@@ -1,0 +1,2150 @@
+diff --git a/add/agent/feedback/__init__.py b/add/agent/feedback/__init__.py
+new file mode 100644
+index 0000000..a6b0061
+--- /dev/null
++++ b/add/agent/feedback/__init__.py
+@@ -0,0 +1,9 @@
++"""Feedback loop: explain how the user's workspace circuit differs from the circuit the agent generated.
++
++Code finds the differences (spice_diff / circuitjs_diff); the LLM only words them (explainer); session.py is the glue
++used by app.py. See explainer.py for the rules (huge diff, number guard, fixed disclaimer)."""
++from . import session
++from .explainer import DISCLAIMER
++from .session import clear_baseline, default_llm, explain, record_baseline, record_workspace_baseline
++
++__all__ = ["DISCLAIMER", "session", "clear_baseline", "default_llm", "explain", "record_baseline", "record_workspace_baseline"]
+diff --git a/add/agent/feedback/circuitjs_diff.py b/add/agent/feedback/circuitjs_diff.py
+new file mode 100644
+index 0000000..ccada54
+--- /dev/null
++++ b/add/agent/feedback/circuitjs_diff.py
+@@ -0,0 +1,235 @@
++"""Diff two CircuitJS dumps (generated baseline vs current workspace) into DiffItems.
++
++Runs on the circuit TEXT that CircuitJS already exports, using your existing parser
++(agent.cascade.dump). No Java JSON export needed.
++
++Matching has no stable component IDs to use (dumps carry none), so it works from position:
++  1. same type at the same coordinates            -> same component (compare its values)
++  2. leftover same-type parts within MOVE_MAX     -> same component, moved
++  3. everything else                              -> removed / added
++Wires are not matched one by one; their changes are summed into a single item.
++Ground symbols, output markers, scopes, hints and header options are ignored.
++
++Limits (be honest about them in the UI):
++  * a component dragged far away reads as "removed" plus "added";
++  * labels are positional ("resistor 2" = second resistor in the generated circuit), not names;
++  * baseline and workspace must be in the same dump dialect (legacy or xml).
++"""
++from __future__ import annotations
++
++import math
++from typing import Optional
++
++from agent.cascade import dump          # your existing parser (add/agent/cascade/dump.py)
++from .explainer import DiffItem
++
++MOVE_MAX = 160          # total Manhattan distance of both endpoints, in dump units (10 grid steps)
++WIRE = "w"
++IGNORED = {"g", "O"}    # ground symbol, output marker: not components
++
++NAMES = {"r": "resistor", "c": "capacitor", "l": "inductor", "d": "diode", "z": "zener diode",
++         "v": "voltage source", "170": "sweep source", "g": "ground", "O": "output marker",
++         "a": "op-amp", "t": "transistor", "f": "MOSFET", "s": "switch", "150": "AND gate",
++         "151": "NAND gate", "152": "OR gate", "153": "NOR gate", "154": "XOR gate"}
++# legacy dumps: (index into Element.tail, parameter name, unit)
++LEGACY_VALUE = {"r": (0, "resistance", "ohm"), "c": (0, "capacitance", "F"),
++                "l": (0, "inductance", "H")}
++
++
++def _name(etype: str) -> str:
++    return NAMES.get(etype, f"element type {etype}")
++
++
++def _is_component(e) -> bool:
++    return e.type != WIRE and e.type not in IGNORED
++
++
++def component_count(text: str) -> int:
++    """Number of real components (no wires, grounds or markers). Pass to explain_changes."""
++    return sum(1 for e in dump.parse(text).elements if _is_component(e))
++
++
++def _same(a, b) -> bool:
++    try:
++        fa, fb = float(a), float(b)
++    except (TypeError, ValueError):
++        return str(a) == str(b)
++    return math.isclose(fa, fb, rel_tol=1e-9, abs_tol=1e-12)
++
++
++def _num(s):
++    try:
++        return float(s)
++    except (TypeError, ValueError):
++        return s
++
++
++def _wire_key(e):
++    a, b = sorted([e.p1, e.p2])
++    return (a, b)
++
++
++def _dist(a, b) -> int:
++    return abs(a.x1 - b.x1) + abs(a.y1 - b.y1) + abs(a.x2 - b.x2) + abs(a.y2 - b.y2)
++
++
++def _labels(elements, prefix: str = "") -> dict:
++    """index -> 'resistor 2' (ordinal among components of that type, in dump order)."""
++    seen: dict = {}
++    out = {}
++    for i, e in enumerate(elements):
++        if not _is_component(e):
++            continue
++        seen[e.type] = seen.get(e.type, 0) + 1
++        out[i] = f"{prefix}{_name(e.type)} {seen[e.type]}"
++    return out
++
++
++# Fields CircuitJS rewrites on every simulation step. They differ between two dumps of the SAME circuit, so comparing
++# them reports edits the user never made. Index into Element.tail. capacitor: voltage across it; inductor: its current;
++# op-amp: its two live output values (seen in a real workspace dump: 0.0000659 -> 0.41 with no edit).
++STATE_FIELDS = {"c": {1}, "l": {1}, "a": {3, 4}}
++
++
++def _without_state(etype: str, tail: list, start: int = 0) -> list:
++    skip = STATE_FIELDS.get(etype, set())
++    return [x for k, x in enumerate(tail[start:], start) if k not in skip]
++
++
++def _fields_differ(etype: str, ta: list, tb: list, start: int = 0) -> bool:
++    """Compare the design fields of two element lines. Newer CircuitJS builds append default fields that an older dump
++    does not have, so only the fields both lines have are compared."""
++    ra, rb = _without_state(etype, ta, start), _without_state(etype, tb, start)
++    n = min(len(ra), len(rb))
++    return any(not _same(x, y) for x, y in zip(ra[:n], rb[:n]))
++
++
++def _value_items(label: str, a, b, ignore_flags: bool = False) -> list:
++    items = []
++    if a.attrs is not None or b.attrs is not None:           # xml dialect: compare attributes
++        aa, bb = a.attrs or {}, b.attrs or {}
++        for key in sorted(set(aa) | set(bb)):
++            if not _same(aa.get(key), bb.get(key)):
++                items.append(DiffItem(label, "changed", key, _num(aa.get(key)), _num(bb.get(key))))
++    elif a.type in LEGACY_VALUE and a.tail and b.tail:
++        idx, param, unit = LEGACY_VALUE[a.type]
++        if not _same(a.tail[idx], b.tail[idx]):
++            items.append(DiffItem(label, "changed", param, _num(a.tail[idx]), _num(b.tail[idx]), unit))
++        if _fields_differ(a.type, a.tail, b.tail, idx + 1):
++            ra, rb = _without_state(a.type, a.tail, idx + 1), _without_state(b.type, b.tail, idx + 1)
++            items.append(DiffItem(label, "changed", "other settings", " ".join(ra) or "-", " ".join(rb) or "-"))
++    else:                                                    # other element types: raw settings
++        if _fields_differ(a.type, a.tail, b.tail):
++            items.append(DiffItem(label, "changed", "settings", " ".join(_without_state(a.type, a.tail)) or "-",
++                                  " ".join(_without_state(b.type, b.tail)) or "-"))
++    if not ignore_flags and str(a.flags) != str(b.flags):
++        items.append(DiffItem(label, "changed", "flags (orientation or options)", a.flags, b.flags))
++    return items
++
++
++MODEL_PREFIXES = ("! ", ". ")     # custom logic ('!') and custom composite ('.') model definitions, one line each
++
++
++def _split_models(text: str):
++    """(text without model-definition lines, {model name: normalised line}). The parser cannot read these lines."""
++    keep, models = [], {}
++    for line in str(text).replace("\r", "").split("\n"):
++        if line.startswith(MODEL_PREFIXES):
++            parts = line.split(None, 2)
++            models[parts[1] if len(parts) > 1 else line] = " ".join(line.split())
++        else:
++            keep.append(line)
++    return "\n".join(keep), models
++
++
++def _model_items(a: dict, b: dict) -> list:
++    out = []
++    for name in sorted(set(a) | set(b)):
++        if name not in b:
++            out.append(DiffItem(label=f"model {name}", kind="removed", param="definition"))
++        elif name not in a:
++            out.append(DiffItem(label=f"model {name}", kind="added", param="definition"))
++        elif a[name] != b[name]:
++            out.append(DiffItem(label=f"model {name}", kind="changed", param="definition", note="its definition was edited"))
++    return out
++
++
++def diff_dumps(base_text: str, cur_text: str, ignore_flags: bool = False) -> list:
++    """DiffItems describing how cur_text differs from base_text. Raises ValueError if unreadable.
++
++    ignore_flags: skip the per-element flags field. Use it when base_text is the generator's own text and cur_text is a
++    CircuitJS dump: CircuitJS sets default flag bits when it loads a circuit, which are not edits."""
++    base_text, base_models = _split_models(base_text)
++    cur_text, cur_models = _split_models(cur_text)
++    try:
++        base, cur = dump.parse(base_text), dump.parse(cur_text)
++    except Exception as exc:                                 # parser errors vary by dialect
++        raise ValueError(f"could not read a circuit dump: {exc}") from exc
++    if base.dialect != cur.dialect:
++        raise ValueError(f"baseline is '{base.dialect}' dialect but the workspace is "
++                         f"'{cur.dialect}'; they cannot be compared")
++
++    be, ce = base.elements, cur.elements
++    blabel, clabel = _labels(be), _labels(ce)
++    b_idx = [i for i, e in enumerate(be) if _is_component(e)]
++    c_idx = [i for i, e in enumerate(ce) if _is_component(e)]
++
++    pairs, exact = [], {}
++    for j in c_idx:                                          # step 1: same type, same place
++        e = ce[j]
++        exact.setdefault((e.type, e.p1, e.p2), []).append(j)
++    left_b = []
++    for i in b_idx:
++        e = be[i]
++        bucket = exact.get((e.type, e.p1, e.p2))
++        if bucket:
++            pairs.append((i, bucket.pop(0), False))
++        else:
++            left_b.append(i)
++    left_c = [j for bucket in exact.values() for j in bucket]
++
++    for i in list(left_b):                                   # step 2: nearby same type = moved
++        cands = [(j, _dist(be[i], ce[j])) for j in left_c if ce[j].type == be[i].type]
++        cands = [c for c in cands if c[1] <= MOVE_MAX]
++        if cands:
++            j = min(cands, key=lambda c: (c[1], c[0]))[0]
++            pairs.append((i, j, True))
++            left_b.remove(i)
++            left_c.remove(j)
++
++    items: list = []
++    for i, j, moved in sorted(pairs):
++        label = blabel[i]
++        if moved:
++            items.append(DiffItem(label, "topology", note="moved, so its connections may have changed"))
++        items.extend(_value_items(label, be[i], ce[j], ignore_flags))
++    for i in left_b:
++        e = be[i]
++        old = e.tail_float(LEGACY_VALUE[e.type][0]) if e.type in LEGACY_VALUE else None
++        unit = LEGACY_VALUE[e.type][2] if e.type in LEGACY_VALUE else ""
++        items.append(DiffItem(blabel[i], "removed", old=old, unit=unit))
++    counts: dict = {}
++    for j in sorted(left_c):
++        e = ce[j]
++        counts[e.type] = counts.get(e.type, 0) + 1
++        new = e.tail_float(LEGACY_VALUE[e.type][0]) if e.type in LEGACY_VALUE else None
++        param = LEGACY_VALUE[e.type][1] if e.type in LEGACY_VALUE else "value"
++        unit = LEGACY_VALUE[e.type][2] if e.type in LEGACY_VALUE else ""
++        items.append(DiffItem(f"new {_name(e.type)} {counts[e.type]}", "added", param, new=new, unit=unit))
++
++    bw = {}
++    for e in be:
++        if e.type == WIRE:
++            bw[_wire_key(e)] = bw.get(_wire_key(e), 0) + 1
++    cw = {}
++    for e in ce:
++        if e.type == WIRE:
++            cw[_wire_key(e)] = cw.get(_wire_key(e), 0) + 1
++    gone = sum(max(0, n - cw.get(k, 0)) for k, n in bw.items())
++    new = sum(max(0, n - bw.get(k, 0)) for k, n in cw.items())
++    if gone or new:
++        items.append(DiffItem("wiring", "topology",
++                              note=f"{gone} wire segment(s) removed and {new} added, "
++                                   "so some connections have changed"))
++    items.extend(_model_items(base_models, cur_models))
++    return items
+diff --git a/add/agent/feedback/explainer.py b/add/agent/feedback/explainer.py
+new file mode 100644
+index 0000000..f8ee828
+--- /dev/null
++++ b/add/agent/feedback/explainer.py
+@@ -0,0 +1,327 @@
++"""Diff explainer: code finds the differences, the LLM only words them.
++
++Pieces (everything is deterministic except the `llm` callable you pass in):
++  baseline store  -> baseline_path / save_baseline / load_baseline
++  diff items      -> DiffItem (map your existing diff output into these)
++  decision rules  -> explain_changes (no baseline / no change / huge / llm)
++  prompt          -> build_prompt
++  number guard    -> check_numbers (rejects numbers that are not in the data)
++  fallback        -> fallback_text (plain list written by code, no LLM)
++
++Standard library only.
++"""
++from __future__ import annotations
++
++import json
++import os
++import re
++import tempfile
++from dataclasses import dataclass, field as dc_field
++from datetime import datetime, timezone
++from typing import Any, Callable, Optional
++
++DISCLAIMER = "I haven't checked whether this circuit still meets your requirement."
++NO_BASELINE_MSG = "There's no generated circuit to compare against."
++NO_CHANGE_MSG = "The workspace matches the generated circuit."
++HUGE_MSG = (
++    "The workspace circuit is a different circuit from the one that was generated, "
++    "so I won't list individual edits. " + DISCLAIMER
++)
++
++HUGE_MIN_ITEMS = 5   # starting guess: tune on real examples
++HUGE_FRACTION = 0.5  # starting guess: tune on real examples
++REL_TOL = 0.01       # a number in the answer may differ from the data by 1%
++
++_KINDS = {"added", "removed", "changed", "topology"}
++
++
++# --------------------------------------------------------------------------
++# Baseline store (one JSON file per session; a new generation overwrites it)
++# --------------------------------------------------------------------------
++_SAFE = re.compile(r"[^A-Za-z0-9_-]")
++
++
++def baseline_path(session_id: str, base_dir: str = "baselines") -> str:
++    return os.path.join(base_dir, _SAFE.sub("_", str(session_id)) + ".json")
++
++
++def save_baseline(path: str, circuit_type: str, spec: dict, circuit: Any,
++                  component_count: Optional[int] = None) -> None:
++    record = {
++        "circuit_type": circuit_type,
++        "spec": spec,
++        "circuit": circuit,
++        "component_count": component_count,
++        "created_at": datetime.now(timezone.utc).isoformat(),
++    }
++    directory = os.path.dirname(path) or "."
++    os.makedirs(directory, exist_ok=True)
++    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
++    try:
++        with os.fdopen(fd, "w", encoding="utf-8") as f:
++            json.dump(record, f)
++        os.replace(tmp, path)  # atomic: a crash never leaves a half-written file
++    except BaseException:
++        if os.path.exists(tmp):
++            os.remove(tmp)
++        raise
++
++
++def load_baseline(path: str) -> Optional[dict]:
++    """Return the baseline dict, or None if missing, unreadable or malformed."""
++    try:
++        with open(path, "r", encoding="utf-8") as f:
++            record = json.load(f)
++    except (OSError, ValueError):
++        return None
++    if not isinstance(record, dict) or "spec" not in record or "circuit_type" not in record:
++        return None
++    return record
++
++
++# --------------------------------------------------------------------------
++# Diff items
++# --------------------------------------------------------------------------
++def _is_num(v: Any) -> bool:
++    return isinstance(v, (int, float)) and not isinstance(v, bool)
++
++
++@dataclass
++class DiffItem:
++    label: str                 # component label as the generator named it, e.g. "R1"
++    kind: str                  # "added" | "removed" | "changed" | "topology"
++    param: str = "value"       # what changed, e.g. "resistance"
++    old: Any = None
++    new: Any = None
++    unit: str = ""
++    note: str = ""             # free text from your code, e.g. a connection change
++    pct_change: Optional[float] = dc_field(init=False, default=None)
++    ratio: Optional[float] = dc_field(init=False, default=None)
++
++    def __post_init__(self) -> None:
++        if self.kind not in _KINDS:
++            raise ValueError(f"kind must be one of {sorted(_KINDS)}, got {self.kind!r}")
++        if _is_num(self.old) and _is_num(self.new) and self.old != 0:
++            self.pct_change = (self.new - self.old) / abs(self.old) * 100.0
++            self.ratio = self.new / self.old
++
++
++def items_from_dicts(rows: list) -> list:
++    """Convenience: build DiffItems from dicts that use the same field names."""
++    return [DiffItem(**row) for row in rows]
++
++
++# --------------------------------------------------------------------------
++# Number formatting and parsing
++# --------------------------------------------------------------------------
++_SI = [(1e9, "G"), (1e6, "M"), (1e3, "k"), (1.0, ""), (1e-3, "m"),
++       (1e-6, "u"), (1e-9, "n"), (1e-12, "p")]
++
++
++def fmt_si(x: float) -> str:
++    if x == 0:
++        return "0"
++    a = abs(x)
++    for scale, prefix in _SI:
++        if a >= scale:
++            return f"{x / scale:.4g}{prefix}"
++    return f"{x:.3g}"
++
++
++def _fmt_val(v: Any, unit: str = "") -> str:
++    if v is None:
++        return "-"
++    if _is_num(v):
++        return fmt_si(float(v)) + unit
++    return str(v)
++
++
++_UNITS = {"f", "h", "hz", "v", "a", "s", "w", "ohm", "ohms", "db", "%"}
++_PREFIX = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "\u00b5": 1e-6, "\u03bc": 1e-6,
++           "m": 1e-3, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9}
++_NUM_RE = re.compile(
++    r"(?<![0-9.])([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*([A-Za-z%\u00b5\u03bc]*)"
++)
++
++
++def _scale(suffix: str) -> float:
++    if not suffix:
++        return 1.0
++    low = suffix.lower()
++    if low in _UNITS:
++        return 1.0
++    if low.startswith("meg") and (low[3:] == "" or low[3:] in _UNITS):
++        return 1e6
++    p = suffix[0]
++    if p in _PREFIX and (suffix[1:] == "" or suffix[1:].lower() in _UNITS):
++        return _PREFIX[p]
++    return 1.0  # unknown word after the number: leave the number unscaled
++
++
++def parse_numbers(text: str) -> list:
++    """All numbers in `text`, in base units ('10 kohm' -> 10000.0, '4.7uF' -> 4.7e-06)."""
++    text = (text.replace("\u2212", "-").replace("\u2126", "ohm").replace("\u03a9", "ohm"))
++    return [float(m.group(1)) * _scale(m.group(2)) for m in _NUM_RE.finditer(text)]
++
++
++# --------------------------------------------------------------------------
++# Number guard
++# --------------------------------------------------------------------------
++def _allowed_numbers(items: list, spec: Any) -> set:
++    allowed: set = set()
++
++    def add(v: Any) -> None:
++        if isinstance(v, bool):
++            return
++        if isinstance(v, (int, float)):
++            allowed.add(abs(float(v)))
++        elif isinstance(v, str):
++            allowed.update(abs(x) for x in parse_numbers(v))
++        elif isinstance(v, dict):
++            for x in v.values():
++                add(x)
++        elif isinstance(v, (list, tuple)):
++            for x in v:
++                add(x)
++
++    for it in items:
++        for v in (it.old, it.new, it.pct_change, it.ratio, it.note, it.label):
++            add(v)
++    add(spec)
++    allowed.update(float(n) for n in range(1, len(items) + 1))  # "two changes", etc.
++    return allowed
++
++
++def _clean(text: str, labels: list) -> str:
++    text = re.sub(r"(?m)^[ \t]*\d+[.)][ \t]+", "", text)  # "1. " list markers
++    for lab in sorted(set(labels), key=len, reverse=True):  # "R1" is a label, not a number
++        text = re.sub(r"(?<![A-Za-z0-9_])" + re.escape(lab) + r"(?![A-Za-z0-9_])", " ", text,
++                      flags=re.IGNORECASE)
++    return text
++
++
++def _close(a: float, b: float) -> bool:
++    return abs(a - b) <= REL_TOL * max(abs(a), abs(b))
++
++
++def check_numbers(text: str, items: list, spec: Any = None) -> tuple:
++    """(ok, offending_numbers). Every number in `text` must appear in the diff or spec.
++
++    Strict on purpose: a rounded number outside 1%, a number only written as a
++    word ('ten'), or a number copied from the docstring is rejected or unseen.
++    """
++    allowed = _allowed_numbers(items, spec)
++    cleaned = _clean(text, [i.label for i in items])
++    bad = [n for n in parse_numbers(cleaned)
++           if not any(_close(abs(n), a) for a in allowed)]
++    return (not bad, bad)
++
++
++# --------------------------------------------------------------------------
++# Prompt and fallback
++# --------------------------------------------------------------------------
++def describe_item(i: DiffItem) -> str:
++    if i.kind == "added":
++        s = f"{i.label}: added ({i.param} {_fmt_val(i.new, i.unit)})"
++    elif i.kind == "removed":
++        s = f"{i.label}: removed (was {_fmt_val(i.old, i.unit)})"
++    elif i.kind == "topology":
++        s = f"{i.label}: connection change"
++    else:
++        s = (f"{i.label}: {i.param} changed from {_fmt_val(i.old, i.unit)} "
++             f"to {_fmt_val(i.new, i.unit)}")
++        if i.pct_change is not None:
++            s += f" ({i.pct_change:+.1f}%, ratio {i.ratio:.3g})"
++    if i.note:
++        s += f" - {i.note}"
++    return s
++
++
++def build_prompt(spec: dict, docstring: str, items: list) -> str:
++    changes = "\n".join("- " + describe_item(i) for i in items)
++    spec_txt = json.dumps(spec, indent=2, ensure_ascii=False, default=str)
++    doc = (docstring or "").strip()[:1500] or "(none)"
++    return f"""You explain how a user's edited circuit differs from the circuit a generator produced.
++
++Rules:
++- Describe only the changes listed below. Do not mention any other component.
++- Use numbers exactly as written below. Never calculate, convert, round or estimate a number.
++- Do not write formulas.
++- Do not say whether the circuit still meets the user's requirement. That has not been checked.
++- You may say what a change tends to do in general (for example, a smaller resistor tends to raise a cutoff), phrased as "likely", using the circuit description. Give no numbers for such effects.
++- Plain language, short: one sentence per change, then at most two sentences of likely effects.
++
++Confirmed requirement (what the circuit was generated from):
++{spec_txt}
++
++Circuit description:
++{doc}
++
++Changes made by the user:
++{changes}
++"""
++
++
++def fallback_text(items: list) -> str:
++    lines = "\n".join("- " + describe_item(i) for i in items)
++    return f"Changes from the generated circuit:\n{lines}\n\n{DISCLAIMER}"
++
++
++# --------------------------------------------------------------------------
++# Orchestrator
++# --------------------------------------------------------------------------
++def _result(text: str, source: str, attempts: int = 0) -> dict:
++    return {"text": text, "source": source, "attempts": attempts}
++
++
++def explain_changes(baseline: Optional[dict], items: list, llm: Callable[[str], str],
++                    docstring: str = "", baseline_size: Optional[int] = None,
++                    max_retries: int = 1) -> dict:
++    """Return {"text", "source", "attempts"}.
++
++    source is one of: no_baseline, no_change, huge_diff, llm, fallback, llm_error.
++    The LLM is called only when there is a baseline and a non-huge, non-empty diff.
++    """
++    if not baseline:
++        return _result(NO_BASELINE_MSG, "no_baseline")
++    if not items:
++        return _result(NO_CHANGE_MSG, "no_change")
++
++    size = baseline_size if baseline_size is not None else baseline.get("component_count")
++    threshold = max(HUGE_MIN_ITEMS, int(HUGE_FRACTION * size)) if size else HUGE_MIN_ITEMS
++    if len(items) > threshold:
++        return _result(HUGE_MSG, "huge_diff")
++
++    prompt = build_prompt(baseline["spec"], docstring, items)
++    attempts = 0
++    for _ in range(1 + max_retries):
++        attempts += 1
++        try:
++            text = llm(prompt)
++        except Exception:
++            return _result(fallback_text(items), "llm_error", attempts)
++        text = (text or "").strip()
++        if not text:
++            continue
++        ok, _bad = check_numbers(text, items, baseline["spec"])
++        if ok:
++            if DISCLAIMER not in text:
++                text += "\n\n" + DISCLAIMER
++            return _result(text, "llm", attempts)
++    return _result(fallback_text(items), "fallback", attempts)
++
++
++def ollama_llm(client=None, model: str = "gpt-oss:120b-cloud") -> Callable[[str], str]:
++    """Untested helper. Pass the SAME client and MODEL your service already uses, e.g.
++    ollama_llm(service.client, service.MODEL). With no client it falls back to the default
++    local Ollama server (127.0.0.1:11434), which is not what your service uses."""
++    if client is None:
++        import ollama  # imported here so the module and tests work without it
++        client = ollama
++
++    def call(prompt: str) -> str:
++        resp = client.chat(model=model, messages=[{"role": "user", "content": prompt}],
++                           options={"temperature": 0})
++        return resp["message"]["content"]
++
++    return call
+diff --git a/add/agent/feedback/session.py b/add/agent/feedback/session.py
+new file mode 100644
+index 0000000..5776580
+--- /dev/null
++++ b/add/agent/feedback/session.py
+@@ -0,0 +1,149 @@
++"""
++Session-level glue for the feedback loop ("explain my changes").
++
++  record_baseline(...)   called right after a circuit is generated: saves the circuit and its confirmed spec
++  explain(...)           called when the user clicks the button: diff the workspace against the baseline, then explain
++
++Everything here is plain Python with no web framework, so it can be tested without FastAPI.
++Never raises for ordinary problems (no baseline, wrong format): it returns a message in the same shape as a result.
++"""
++from __future__ import annotations
++
++import inspect
++import logging
++from pathlib import Path
++from typing import Callable, Optional
++
++from . import circuitjs_diff, spice_diff
++from .explainer import (DISCLAIMER, baseline_path, describe_item, explain_changes, load_baseline, ollama_llm,
++                        save_baseline)
++
++log = logging.getLogger(__name__)
++
++MAX_NETLIST_CHARS = 200_000
++
++
++def baselines_dir(output_dir, target: str) -> Path:
++    return Path(output_dir) / "baselines" / target
++
++
++def docstring_for(functions: dict, name: str) -> str:
++    """The generator's own docstring. SPICE tools are wrappers; the original function's docstring is the useful one."""
++    fn = functions.get(name)
++    if fn is None:
++        return ""
++    fn = getattr(fn, "__wrapped_spice__", fn)
++    return inspect.getdoc(fn) or ""
++
++
++def _count(target: str, text: str) -> Optional[int]:
++    try:
++        return spice_diff.component_count(text) if target == "spice" else circuitjs_diff.component_count(text)
++    except Exception:  # a count is only a tuning hint; never block saving on it
++        return None
++
++
++def record_baseline(output_dir, target: str, session_id: str, circuit: dict) -> bool:
++    """Save the newest generated circuit of this session as the baseline. Returns False (and logs) on any failure:
++    a baseline problem must never break the chat."""
++    try:
++        text = circuit["netlist"]
++        _workspace_path(output_dir, target, session_id).unlink(missing_ok=True)
++        save_baseline(baseline_path(session_id, str(baselines_dir(output_dir, target))),
++                      circuit_type=circuit["circuit"], spec=circuit.get("arguments") or {}, circuit=text,
++                      component_count=_count(target, text))
++        return True
++    except Exception as e:
++        log.warning("could not save the baseline for %s: %s", session_id, e)
++        return False
++
++
++def _workspace_path(output_dir, target: str, session_id: str) -> Path:
++    return Path(baseline_path(session_id, str(baselines_dir(output_dir, target)))).with_suffix(".workspace.txt")
++
++
++def record_workspace_baseline(output_dir, target: str, session_id: str, netlist: str) -> bool:
++    """Save what the workspace dumped to right after the user imported the generated circuit. CircuitJS rewrites a
++    circuit when it loads it (extra default fields, flag bits), so comparing against its own dump is the only
++    comparison that is not full of differences nobody made. Needs a generated-circuit baseline to exist."""
++    try:
++        if not isinstance(netlist, str) or not netlist.strip() or len(netlist) > MAX_NETLIST_CHARS:
++            return False
++        if load_baseline(baseline_path(session_id, str(baselines_dir(output_dir, target)))) is None:
++            return False
++        path = _workspace_path(output_dir, target, session_id)
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_text(netlist, encoding="utf-8")
++        return True
++    except Exception as e:
++        log.warning("could not save the workspace baseline for %s: %s", session_id, e)
++        return False
++
++
++def _load_workspace_baseline(output_dir, target: str, session_id: str) -> Optional[str]:
++    try:
++        return _workspace_path(output_dir, target, session_id).read_text(encoding="utf-8")
++    except OSError:
++        return None
++
++
++def clear_baseline(output_dir, target: str, session_id: str) -> None:
++    Path(baseline_path(session_id, str(baselines_dir(output_dir, target)))).unlink(missing_ok=True)
++    _workspace_path(output_dir, target, session_id).unlink(missing_ok=True)
++
++
++def _msg(text: str, source: str) -> dict:
++    return {"text": text, "source": source, "attempts": 0, "n_changes": 0}
++
++
++def explain(output_dir, target: str, session_id: str, netlist: str, functions: dict, llm: Callable[[str], str],
++            refs: Optional[dict] = None, baseline_netlist: Optional[str] = None,
++            baseline_refs: Optional[dict] = None) -> dict:
++    """Result dict: text, source, attempts, n_changes. `source` says how the text was made (see explain_changes)
++    plus 'compare_error' when the two circuits cannot be compared.
++
++    baseline_netlist / baseline_refs / refs (SPICE canvas only): the canvas netlist captured when the circuit was drawn,
++    and {canvas element id: part name} for it and for `netlist`. They make part matching exact; without them parts are
++    matched by name."""
++    base = load_baseline(baseline_path(session_id, str(baselines_dir(output_dir, target))))
++    if base is None:
++        res = explain_changes(None, [], llm)
++        res["n_changes"] = 0
++        return res
++    if not isinstance(netlist, str) or not netlist.strip():
++        return _msg("The workspace is empty, so there is nothing to compare.", "compare_error")
++    if len(netlist) > MAX_NETLIST_CHARS or (baseline_netlist and len(baseline_netlist) > MAX_NETLIST_CHARS):
++        return _msg("The circuit text is too large to compare.", "compare_error")
++
++    exact = bool(baseline_netlist and refs and baseline_refs)
++    snapshot = None if baseline_netlist else _load_workspace_baseline(output_dir, target, session_id)
++    base_text = baseline_netlist or snapshot or base["circuit"]
++    try:
++        if target == "spice":
++            items = spice_diff.diff_netlists(base_text, netlist, baseline_refs if exact else None, refs if exact else None)
++            by_value = (not exact) and bool(items) and spice_diff.match_mode(base_text, netlist) == "value"
++        else:
++            items = circuitjs_diff.diff_dumps(base_text, netlist, ignore_flags=not (baseline_netlist or snapshot))
++            by_value = False
++    except ValueError as e:
++        return _msg(f"I couldn't compare the workspace with the generated circuit: {e}", "compare_error")
++
++    size = _count(target, base_text)
++    res = explain_changes(base, items, llm, docstring=docstring_for(functions, base["circuit_type"]), baseline_size=size)
++    res["n_changes"] = len(items)
++    if res["source"] == "huge_diff" and target == "circuitjs" and not (baseline_netlist or snapshot):
++        res["text"] += ("\n\nTip: click 'Import Circuit' on the generated circuit first, then make your edit. "
++                        "Without that, CircuitJS's own rewriting of the circuit shows up as differences.")
++    res["changes"] = [describe_item(i) for i in items]      # what the code found; lets a surprising answer be inspected
++    print(f"[explain-changes] {target} session {session_id}: {len(items)} change(s) -> {res['source']}: {res['changes'][:12]}")
++    if by_value and res["source"] in ("llm", "fallback", "llm_error"):
++        text = res["text"]
++        note = spice_diff.VALUE_MODE_NOTE
++        res["text"] = (text[: -len(DISCLAIMER)].rstrip() + "\n\n" + note + "\n\n" + DISCLAIMER) if text.endswith(DISCLAIMER) \
++            else text + "\n\n" + note
++    return res
++
++
++def default_llm(service) -> Callable[[str], str]:
++    """The same Ollama client and model the agent already uses."""
++    return ollama_llm(service.client, service.MODEL)
+diff --git a/add/agent/feedback/spice_diff.py b/add/agent/feedback/spice_diff.py
+new file mode 100644
+index 0000000..5e00a65
+--- /dev/null
++++ b/add/agent/feedback/spice_diff.py
+@@ -0,0 +1,403 @@
++"""
++spice_diff.py - diff two SPICE netlists into DiffItems for diff_explainer.explain_changes.
++
++Code finds the facts here; the LLM only phrases them (see diff_explainer.py).
++
++Two matching modes
++  name mode      parts are matched by reference name (R1, Rf, C1 ...), case-insensitive. Used when the edited text still
++                 uses the generator's names, e.g. the user edited the netlist text box.
++  value mode     used when the names clearly do not line up (the canvas renumbers parts R1, R2... and invents node
++                 names). Parts are compared per type by their values only, with no identity and no connections. The
++                 reply says so, because "which resistor changed" is then a guess for anything but a lone swap.
++
++What is compared
++  R, C, L        value (and, in name mode, the two nodes)
++  other parts    nodes (name mode) and the rest of the card as text
++  .subckt        compared as a whole; the body is never listed
++  directives     .ac/.tran/.dc/.op/.options/.ic/.nodeset as text; .model per name; .param per name
++Ignored: title (first line), comments, blank lines, .end, case, whitespace, 'gnd' vs '0'.
++
++Not detected: renamed parts (read as removed + added), a part moved to other nodes in value mode.
++"""
++from __future__ import annotations
++
++import math
++import re
++from collections import Counter
++
++from .explainer import DiffItem
++
++NAMES = {"r": "resistor", "c": "capacitor", "l": "inductor", "v": "voltage source", "i": "current source",
++         "d": "diode", "q": "transistor", "m": "MOSFET", "j": "JFET", "x": "subcircuit instance",
++         "s": "switch", "w": "switch", "b": "behavioural source", "e": "controlled source",
++         "g": "controlled source", "f": "controlled source", "h": "controlled source", "k": "coupling",
++         "u": "device", "z": "device", "t": "transmission line", "o": "device"}
++VALUE_PARTS = {"r": ("resistance", "ohm"), "c": ("capacitance", "F"), "l": ("inductance", "H")}
++NODE_COUNT = {"r": 2, "c": 2, "l": 2, "v": 2, "i": 2, "d": 2, "b": 2, "f": 2, "h": 2,
++              "q": 3, "j": 3, "z": 3, "m": 4, "s": 4, "w": 2, "e": 4, "g": 4}
++ANALYSES = (".ac", ".tran", ".dc", ".op", ".tf", ".noise", ".pz", ".sens", ".disto")
++NAME_MATCH_MIN = 0.5      # below this share of baseline names found in the edit, switch to value mode
++_SUFFIX = {"t": 1e12, "g": 1e9, "k": 1e3, "m": 1e-3, "u": 1e-6, "n": 1e-9, "p": 1e-12, "f": 1e-15}
++_NUM = re.compile(r"^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-z]*)$", re.I)
++
++
++def spice_num(tok: str):
++    """SPICE number -> float, or None if the token is not a plain number (a {expression}, a name, a model...)."""
++    t = tok.strip().lower()
++    m = _NUM.match(t)
++    if not m:
++        return None
++    base, suf = float(m.group(1)), m.group(2)
++    if not suf:
++        return base
++    if suf.startswith("meg"):
++        return base * 1e6
++    if suf.startswith("mil"):
++        return base * 25.4e-6
++    if suf[0] in _SUFFIX:
++        return base * _SUFFIX[suf[0]]
++    return base          # trailing unit letters such as 'ohm', 'f', 'h', 'hz': SPICE ignores them
++
++
++
++_LIT = re.compile(r"(?<![A-Za-z0-9_.])[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?(?:meg|mil|[tgkmunpf])?(?![A-Za-z0-9_])", re.I)
++REL_TOL = 1e-3            # the canvas writes 6 significant digits; a change below 0.1 % is not reported
++
++
++def _skeleton(text: str):
++    """(text with every number replaced by '#', [numbers]) so '1.59155e-7' and '1.591549431e-07' compare equal."""
++    nums: list = []
++
++    def sub(m):
++        v = spice_num(m.group(0))
++        if v is None:
++            return m.group(0)
++        nums.append(v)
++        return "#"
++    return _LIT.sub(sub, _norm(text)), nums
++
++
++def same_text(a: str, b: str) -> bool:
++    sa, na = _skeleton(a)
++    sb, nb = _skeleton(b)
++    return sa == sb and len(na) == len(nb) and all(math.isclose(x, y, rel_tol=REL_TOL, abs_tol=1e-30) for x, y in zip(na, nb))
++
++
++def _canon_source(rest: list) -> str:
++    """V/I source card -> 'dc ac wave' in a fixed order, so 'DC 0 AC 1 SIN(...)' equals 'SIN(...) AC 1'."""
++    text = " ".join(rest)
++    wave = re.search(r"\b(sin|pulse|exp|sffm|am|pwl|dc)\s*\(([^)]*)\)", text, re.I)
++    body = text.replace(wave.group(0), " ") if wave else text
++    ac = re.search(r"\bac\s+(\S+)(?:\s+(\S+))?", body, re.I)
++    if ac:
++        body = body.replace(ac.group(0), " ")
++    dc = re.search(r"\bdc\s+(\S+)", body, re.I)
++    dcv = dc.group(1) if dc else (body.split()[0] if body.split() else "0")
++    parts = [f"dc {dcv}", f"ac {ac.group(1)}" if ac else "ac 0"]
++    if wave:
++        parts.append(f"{wave.group(1).lower()}({wave.group(2)})")
++    return " ".join(parts)
++
++
++def _norm(s: str) -> str:
++    return " ".join(s.lower().split())
++
++
++class Netlist:
++    def __init__(self, text: str):
++        self.parts: dict = {}       # key (lower name) -> dict(name, kind, nodes, value, rest)
++        self.subckts: dict = {}     # name -> normalised body
++        self.models: dict = {}      # name -> normalised card
++        self.params: dict = {}      # name -> normalised value
++        self.directives: dict = {}  # first word -> normalised full line(s)
++        self._parse(text)
++
++    def _logical_lines(self, text: str) -> list:
++        out: list = []
++        lines = str(text or "").replace("\r", "").split("\n")
++        for idx, raw in enumerate(lines):
++            if idx == 0:
++                continue                                  # the first line of a SPICE deck is the title
++            line = raw.split(";")[0].rstrip() if ";" in raw else raw.rstrip()
++            s = line.strip()
++            if not s or s.startswith("*"):
++                continue
++            if s.startswith("+") and out:
++                out[-1] += " " + s[1:].strip()
++            else:
++                out.append(s)
++        return out
++
++    def _parse(self, text: str) -> None:
++        body: list = []
++        sub = None
++        for line in self._logical_lines(text):
++            low = line.lower()
++            if low.startswith(".subckt"):
++                sub = low.split()[1] if len(low.split()) > 1 else "?"
++                body = [_norm(line)]
++                continue
++            if low.startswith(".ends"):
++                if sub is not None:
++                    self.subckts[sub] = "\n".join(body)
++                sub, body = None, []
++                continue
++            if sub is not None:
++                body.append(_norm(line))
++                continue
++            if low.startswith(".end") and low.split()[0] == ".end":
++                continue
++            if line[0] == ".":
++                self._directive(line)
++            else:
++                self._part(line)
++
++    def _directive(self, line: str) -> None:
++        tok = _norm(line).split()
++        word = tok[0]
++        if word == ".model" and len(tok) > 1:
++            self.models[tok[1]] = " ".join(tok[2:])
++        elif word == ".param":
++            for pair in re.findall(r"([A-Za-z_]\w*)\s*=\s*(\{[^}]*\}|\S+)", line):
++                self.params[pair[0].lower()] = pair[1].lower()
++        else:
++            self.directives[word] = (self.directives.get(word, "") + " | " if word in self.directives else "") + _norm(line)
++
++    def _part(self, line: str) -> None:
++        tok = line.split()
++        name = tok[0]
++        kind = name[0].lower()
++        args = tok[1:]
++        if kind == "x":
++            pos = []
++            for t in args:
++                if "=" in t:
++                    break
++                pos.append(t)
++            nodes, rest = [n.lower() for n in pos[:-1]], [t.lower() for t in [pos[-1]] + args[len(pos):]] if pos else []
++        else:
++            n = NODE_COUNT.get(kind, 2)
++            nodes, rest = [t.lower() for t in args[:n]], [t.lower() for t in args[n:]]
++        nodes = ["0" if x == "gnd" else x for x in nodes]
++        value = None
++        if kind in VALUE_PARTS and rest:
++            value = spice_num(rest[0])
++        self.parts[name.lower()] = {"name": name, "kind": kind, "nodes": nodes, "value": value, "rest": rest}
++
++
++def component_count(text: str) -> int:
++    return len(Netlist(text).parts)
++
++
++def _same_value(a, b) -> bool:
++    return math.isclose(a, b, rel_tol=REL_TOL, abs_tol=1e-30)
++
++
++def _text_item(label: str, param: str, old, new) -> DiffItem:
++    if old is None:
++        return DiffItem(label=label, kind="added", param=param, new=new)
++    if new is None:
++        return DiffItem(label=label, kind="removed", param=param, old=old)
++    return DiffItem(label=label, kind="changed", param=param, old=old, new=new)
++
++
++def _part_text(p: dict) -> str:
++    return _canon_source(p["rest"]) if p["kind"] in "vi" else " ".join(p["rest"])
++
++
++def _pair_parts(a: Netlist, b: Netlist, exact: bool = False) -> tuple:
++    """(pairs, only_a, only_b). Same name -> pair. Then, unless `exact` (identities are known), per part type one
++    leftover on each side -> pair (renamed)."""
++    pairs = [(pa, b.parts[k], False) for k, pa in a.parts.items() if k in b.parts]
++    left_a = [p for k, p in a.parts.items() if k not in b.parts]
++    left_b = [p for k, p in b.parts.items() if k not in a.parts]
++    for kind in ([] if exact else sorted({p["kind"] for p in left_a})):
++        la = [p for p in left_a if p["kind"] == kind]
++        lb = [p for p in left_b if p["kind"] == kind]
++        if len(la) == 1 and len(lb) == 1:
++            pairs.append((la[0], lb[0], True))
++            left_a.remove(la[0])
++            left_b.remove(lb[0])
++    return pairs, left_a, left_b
++
++
++def _name_mode(a: Netlist, b: Netlist, exact: bool = False) -> list:
++    items: list = []
++    pairs, only_a, only_b = _pair_parts(a, b, exact)
++    fwd, rev = {"0": "0"}, {"0": "0"}          # baseline node -> workspace node: node NAMES may differ, wiring may not
++
++    def fits(order: list, cur: list) -> bool:
++        return len(order) == len(cur) and all(fwd.get(x, y) == y and rev.get(y, x) == x for x, y in zip(order, cur))
++
++    for pa, pb, renamed in pairs:
++        label = pa["name"]
++        tag = f"now named {pb['name']}" if renamed else ""
++        orders = [pa["nodes"]] + ([pa["nodes"][::-1]] if pa["kind"] in "rl" and len(pa["nodes"]) == 2 else [])
++        ok = next((o for o in orders if fits(o, pb["nodes"])), None)
++        if ok is None:
++            items.append(DiffItem(label=label, kind="topology", param="connection",
++                                  note="; ".join(x for x in (f"pins {' '.join(pa['nodes'])} no longer match the rest of the wiring", tag) if x)))
++        else:
++            for x, y in zip(ok, pb["nodes"]):
++                fwd[x], rev[y] = y, x
++        if pa["kind"] in VALUE_PARTS and pa["value"] is not None and pb["value"] is not None:
++            if not _same_value(pa["value"], pb["value"]):
++                param, unit = VALUE_PARTS[pa["kind"]]
++                items.append(DiffItem(label=label, kind="changed", param=param, old=pa["value"], new=pb["value"],
++                                      unit=unit, note=tag))
++            if not same_text(" ".join(pa["rest"][1:]), " ".join(pb["rest"][1:])):
++                items.append(DiffItem(label=label, kind="changed", param="settings",
++                                      old=" ".join(pa["rest"][1:]) or "-", new=" ".join(pb["rest"][1:]) or "-"))
++        elif not same_text(_part_text(pa), _part_text(pb)):
++            param = "source" if pa["kind"] in "vi" else "settings"
++            items.append(DiffItem(label=label, kind="changed", param=param, old=_part_text(pa) or "-",
++                                  new=_part_text(pb) or "-", note=tag))
++        elif tag and ok is not None:
++            pass                                   # renamed only: not a change the user made to the circuit
++    items += [_removed(p["name"], p) for p in only_a]
++    items += [_added(p["name"], p) for p in only_b]
++    return items
++
++
++def _desc(p: dict) -> str:
++    if p["kind"] in VALUE_PARTS and p["value"] is not None:
++        return VALUE_PARTS[p["kind"]][0]
++    return "settings"
++
++
++def _added(label: str, p: dict) -> DiffItem:
++    if p["kind"] in VALUE_PARTS and p["value"] is not None:
++        param, unit = VALUE_PARTS[p["kind"]]
++        return DiffItem(label=label, kind="added", param=param, new=p["value"], unit=unit,
++                        note=f"{NAMES.get(p['kind'], 'part')} between {' '.join(p['nodes'])}")
++    return DiffItem(label=label, kind="added", param="settings", new=_part_text(p) or "-",
++                    note=f"{NAMES.get(p['kind'], 'part')} on {' '.join(p['nodes'])}")
++
++
++def _removed(label: str, p: dict) -> DiffItem:
++    if p["kind"] in VALUE_PARTS and p["value"] is not None:
++        param, unit = VALUE_PARTS[p["kind"]]
++        return DiffItem(label=label, kind="removed", param=param, old=p["value"], unit=unit,
++                        note=f"{NAMES.get(p['kind'], 'part')} between {' '.join(p['nodes'])}")
++    return DiffItem(label=label, kind="removed", param="settings", old=_part_text(p) or "-",
++                    note=f"{NAMES.get(p['kind'], 'part')} on {' '.join(p['nodes'])}")
++
++
++def _value_key(p: dict):
++    if p["kind"] in VALUE_PARTS and p["value"] is not None:
++        return float(f"{p['value']:.6g}")
++    return _part_text(p)
++
++
++def _value_mode(a: Netlist, b: Netlist) -> list:
++    """No identity: per part type, compare the multisets of values. A lone swap within a type is a 'changed'."""
++    items: list = []
++    for kind in sorted({p["kind"] for p in [*a.parts.values(), *b.parts.values()]}):
++        ca = Counter(_value_key(p) for p in a.parts.values() if p["kind"] == kind)
++        cb = Counter(_value_key(p) for p in b.parts.values() if p["kind"] == kind)
++        gone, new = list((ca - cb).elements()), list((cb - ca).elements())
++        noun = NAMES.get(kind, "part")
++        if len(gone) == 1 and len(new) == 1:
++            if kind in VALUE_PARTS:
++                param, unit = VALUE_PARTS[kind]
++                items.append(DiffItem(label=f"the {noun} that was {_fmt(gone[0])}", kind="changed", param=param,
++                                      old=gone[0], new=new[0], unit=unit))
++            else:
++                items.append(DiffItem(label=f"one {noun}", kind="changed", param="settings", old=gone[0], new=new[0]))
++            continue
++        for v in gone:
++            items.append(_gen(noun, kind, "removed", v))
++        for v in new:
++            items.append(_gen(noun, kind, "added", v))
++    return items
++
++
++def _fmt(v) -> str:
++    from .explainer import fmt_si
++    return fmt_si(float(v)) if isinstance(v, (int, float)) else str(v)
++
++
++def _gen(noun: str, kind: str, how: str, v) -> DiffItem:
++    if kind in VALUE_PARTS:
++        param, unit = VALUE_PARTS[kind]
++        kw = {"old": v} if how == "removed" else {"new": v}
++        return DiffItem(label=f"a {noun} of {_fmt(v)}{unit}", kind=how, param=param, unit=unit, **kw)
++    kw = {"old": v} if how == "removed" else {"new": v}
++    return DiffItem(label=f"a {noun}", kind=how, param="settings", **kw)
++
++
++def _shared(a: Netlist, b: Netlist) -> list:
++    items: list = []
++    for name in sorted(set(a.subckts) | set(b.subckts)):
++        sa, sb = a.subckts.get(name), b.subckts.get(name)
++        label = f"subcircuit {name}"
++        if sa is None:
++            items.append(DiffItem(label=label, kind="added", param="definition"))
++        elif sb is None:
++            items.append(DiffItem(label=label, kind="removed", param="definition"))
++        elif not same_text(sa, sb):
++            items.append(DiffItem(label=label, kind="changed", param="definition", note="its definition was edited"))
++    for name in sorted(set(a.models) | set(b.models)):
++        ma, mb = a.models.get(name), b.models.get(name)
++        if (ma is None) != (mb is None) or (ma is not None and not same_text(ma, mb)):
++            items.append(_text_item(f"model {name}", "model card", ma, mb))
++    for name in sorted(set(a.params) | set(b.params)):
++        pa, pb = a.params.get(name), b.params.get(name)
++        if (pa is None) != (pb is None) or (pa is not None and not same_text(pa, pb)):
++            na, nb = (spice_num(pa) if pa else None), (spice_num(pb) if pb else None)
++            if na is not None and nb is not None:
++                items.append(DiffItem(label=f".param {name}", kind="changed", param="value", old=na, new=nb))
++            else:
++                items.append(_text_item(f".param {name}", "value", pa, pb))
++    for word in sorted(set(a.directives) | set(b.directives)):
++        da, db = a.directives.get(word), b.directives.get(word)
++        if (da is None) != (db is None) or (da is not None and not same_text(da, db)):
++            param = "analysis" if word in ANALYSES else "setting"
++            items.append(_text_item(word, param, da, db))
++    return items
++
++
++def match_mode(base_text: str, cur_text: str) -> str:
++    """'name' when the edit still uses the generator's part names, else 'value' (see the module docstring)."""
++    a, b = Netlist(base_text), Netlist(cur_text)
++    if not a.parts:
++        return "name"
++    return "name" if sum(1 for k in a.parts if k in b.parts) / len(a.parts) >= NAME_MATCH_MIN else "value"
++
++
++VALUE_MODE_NOTE = ("Part names in your workspace differ from the generated circuit, so parts were compared by value only. "
++                   "Connections were not compared, and which part changed is a best match.")
++
++
++def _relabel(cur: Netlist, base: Netlist, base_refs: dict, cur_refs: dict) -> None:
++    """Give every workspace part the name it had in the baseline, found through the canvas element id. A part whose id
++    is not in the baseline is new and keeps its own name (prefixed 'new ' if that name is already taken)."""
++    base_name = {str(i): r for i, r in base_refs.items()}
++    id_of = {str(r).lower(): str(i) for i, r in cur_refs.items()}
++    parts: dict = {}
++    for key, p in cur.parts.items():
++        ident = id_of.get(key)
++        if ident is not None and ident in base_name:
++            name = base_name[ident]
++            parts[name.lower()] = dict(p, name=name)
++        else:
++            name = f"new {p['name']}" if key in base.parts else p["name"]
++            parts["~new~" + name.lower()] = dict(p, name=name)
++    cur.parts = parts
++
++
++def diff_netlists(base_text: str, cur_text: str, base_refs: dict | None = None, cur_refs: dict | None = None) -> list:
++    """DiffItems describing how cur_text differs from base_text. Raises ValueError if either has no parts at all.
++
++    base_refs / cur_refs: {canvas element id: part name} for each text (the canvas builder returns this map). When both
++    are given, parts are matched by element id, which stays right when the canvas renumbers parts after a delete."""
++    a, b = Netlist(base_text), Netlist(cur_text)
++    if not a.parts:
++        raise ValueError("the saved baseline netlist has no circuit parts")
++    if not b.parts:
++        raise ValueError("the workspace netlist has no circuit parts")
++    exact = bool(base_refs) and bool(cur_refs)
++    if exact:
++        _relabel(b, a, base_refs, cur_refs)
++    by_name = exact or match_mode(base_text, cur_text) == "name"
++    return (_name_mode(a, b, exact) if by_name else _value_mode(a, b)) + _shared(a, b)
+diff --git a/add/app.py b/add/app.py
+index f1efc47..4f15358 100644
+--- a/add/app.py
++++ b/add/app.py
+@@ -26,7 +26,7 @@ from fastapi import FastAPI, HTTPException
+ from fastapi.middleware.cors import CORSMiddleware
+ from pydantic import BaseModel, Field
+ 
+-from agent import service
++from agent import feedback, service
+ 
+ app = FastAPI(title="Circuit Agent API")
+ 
+@@ -171,6 +171,9 @@ def _handle_turn(session_id: str | None, text: str, target: str = DEFAULT_TARGET
+         except OSError as e:
+             print(f"Warning: could not save transcript for {sid}: {e}")
+ 
++        if circuits:  # the newest generated circuit and its confirmed parameters are what "explain my changes" compares against
++            feedback.record_baseline(service.OUTPUT_DIR, target, sid, circuits[-1])
++
+     return sid, reply, circuits
+ 
+ 
+@@ -198,6 +201,17 @@ class ChatResponse(BaseModel):
+     circuits: list[Circuit]
+ 
+ 
++class ExplainRequest(BaseModel):
++    session_id: str
++    target: str = DEFAULT_TARGET
++    netlist: str = Field(..., min_length=1, max_length=feedback.session.MAX_NETLIST_CHARS)   # the workspace circuit as text
++    # SPICE canvas only: the canvas netlist captured when the circuit was drawn, and {canvas element id: part name} for
++    # both netlists. They make part matching exact. Leave them out when the user edited the netlist text instead.
++    refs: dict[str, str] | None = None
++    baseline_netlist: str | None = Field(None, max_length=feedback.session.MAX_NETLIST_CHARS)
++    baseline_refs: dict[str, str] | None = None
++
++
+ class DialogQuery(BaseModel):
+     query: str = Field(..., min_length=1)
+     session_id: str | None = None
+@@ -240,6 +254,39 @@ def dialog_query(req: DialogQuery):
+     return out
+ 
+ 
++def _tool_functions(target: str) -> dict:
++    """The functions of one mode, for their docstrings. Older service.py files only have available_functions."""
++    return getattr(service, "_FUNCTIONS", {}).get(target) or getattr(service, "available_functions", {})
++
++
++class WorkspaceBaseline(BaseModel):
++    session_id: str
++    target: str = DEFAULT_TARGET
++    netlist: str = Field(..., min_length=1, max_length=feedback.session.MAX_NETLIST_CHARS)
++
++
++@app.post("/workspace-baseline")
++def workspace_baseline(req: WorkspaceBaseline):
++    """The workspace dump taken right after the user imported the generated circuit (see feedback.session)."""
++    target = _target(req.target)
++    if not _SID_RE.match(req.session_id):
++        raise HTTPException(status_code=404, detail="Unknown session")
++    return {"saved": feedback.record_workspace_baseline(service.OUTPUT_DIR, target, req.session_id, req.netlist)}
++
++
++@app.post("/explain-changes")
++def explain_changes(req: ExplainRequest):
++    """Compare the user's workspace circuit with the circuit generated in this session and explain the differences.
++    Code does the comparison; the model only words it. The reply always says the requirement was not re-checked."""
++    target = _target(req.target)
++    if not _SID_RE.match(req.session_id):
++        raise HTTPException(status_code=404, detail="Unknown session")
++    result = feedback.explain(
++        service.OUTPUT_DIR, target, req.session_id, req.netlist, _tool_functions(target), feedback.default_llm(service),
++        refs=req.refs, baseline_netlist=req.baseline_netlist, baseline_refs=req.baseline_refs)
++    return {"success": True, "session_id": req.session_id, "target": target, **result}
++
++
+ @app.get("/history/{session_id}")
+ def history(session_id: str, target: str = DEFAULT_TARGET):
+     """Transcript for a session (empty list if unknown) so the dialog can restore it."""
+@@ -265,6 +312,7 @@ def reset(session_id: str, target: str = DEFAULT_TARGET):
+             session["messages"] = _new_conversation(target)
+             session["transcript"] = []
+     _session_file(session_id, target).unlink(missing_ok=True)
++    feedback.clear_baseline(service.OUTPUT_DIR, target, session_id)
+     return {"session_id": session_id, "target": target, "status": "reset"}
+ 
+ 
+@@ -276,6 +324,7 @@ def delete_session(session_id: str, target: str = DEFAULT_TARGET):
+     with _sessions_guard:
+         _sessions.pop((target, session_id), None)
+     _session_file(session_id, target).unlink(missing_ok=True)
++    feedback.clear_baseline(service.OUTPUT_DIR, target, session_id)
+     return {"session_id": session_id, "target": target, "status": "deleted"}
+ 
+ 
+diff --git a/add/tests/fixtures/feedback_spice.json b/add/tests/fixtures/feedback_spice.json
+new file mode 100644
+index 0000000..8734973
+--- /dev/null
++++ b/add/tests/fixtures/feedback_spice.json
+@@ -0,0 +1,36 @@
++{
++ "generated": {
++  "rc_lowpass": "* RC low-pass filter, fc = 1000 Hz (R = 1000, C = 1.591549431e-07)\nVin in 0 DC 0 AC 1 SIN(0 1 1000)\nR1 in out 1000\nC1 out 0 1.591549431e-07\n.ac dec 20 10 100000\n.end\n",
++  "inverting_amplifier": "* Inverting amplifier, gain = -3 (Rin = 1000, Rf = 3000)\n.subckt opamp inp inn out params: gain=100000 vmax=15\nBout out 0 V={vmax}*tanh({gain}*(V(inp)-V(inn))/{vmax})\nRd inp inn 1e12\n.ends opamp\nVin in 0 DC 0 AC 1 SIN(0 1 1000)\nRin in n1 1000\nRf n1 out 3000\nXU1 0 n1 out opamp\n.tran 5e-06 0.004\n.end\n",
++  "butterworth_lowpass_2nd": "* 2nd-order MFB low-pass, fc = 1000 Hz, Q = 0.7071, gain -1 (R1 = 11253.95395, R2 = 5626.976976, R3 = 11253.95395, C1 = 4e-08, C2 = 1e-08)\n.subckt opamp inp inn out params: gain=100000 vmax=15\nBout out 0 V={vmax}*({gain}*(V(inp)-V(inn))/{vmax})/sqrt(1+({gain}*(V(inp)-V(inn))/{vmax})**2)\nRd inp inn 1e12\n.ends opamp\nVin in 0 DC 0 AC 1 SIN(0 1 1000) AC 1\nR1 in a 11253.95395\nC1 a 0 4e-08\nR3 a out 11253.95395\nR2 a b 5626.976976\nC2 b out 1e-08\nXU1 0 b out opamp\n.ac dec 40 10 100000\n.end\n"
++ },
++ "canvas_rc": "rc_lowpass\nV1 in 0 SIN(0 1 1000) AC 1\nR1 in out 1000\nC1 out 0 1.59155e-7\n.ac dec 20 10 100000\n.end\n",
++ "amp": {
++  "base": "x\nV1 in 0 SIN(0 1 1000) AC 1\nR1 in n1 1000\nB1 out 0 V=0+15*tanh(100000*(v(0)-v(n1))/15)\nR2 n1 out 3000\n.tran 5e-06 0.004\n.end\n",
++  "base_refs": {
++   "1": "V1",
++   "6": "R1",
++   "9": "B1",
++   "11": "R2"
++  },
++  "delete": {
++   "text": "x\nV1 in 0 SIN(0 1 1000) AC 1\nB1 out 0 V=0+15*tanh(100000*(v(0)-v(n1))/15)\nR1 n1 out 3000\n.tran 5e-06 0.004\n.end\n",
++   "refs": {
++    "1": "V1",
++    "9": "B1",
++    "11": "R1"
++   },
++   "expect": "one resistor removed"
++  },
++  "value": {
++   "text": "x\nV1 in 0 SIN(0 1 1000) AC 1\nR1 in n1 4700\nB1 out 0 V=0+15*tanh(100000*(v(0)-v(n1))/15)\nR2 n1 out 3000\n.tran 5e-06 0.004\n.end\n",
++   "refs": {
++    "1": "V1",
++    "6": "R1",
++    "9": "B1",
++    "11": "R2"
++   },
++   "expect": "one resistor value change"
++  }
++ }
++}
+\ No newline at end of file
+diff --git a/add/tests/test_feedback_circuitjs.py b/add/tests/test_feedback_circuitjs.py
+new file mode 100644
+index 0000000..34f824b
+--- /dev/null
++++ b/add/tests/test_feedback_circuitjs.py
+@@ -0,0 +1,270 @@
++import unittest
++from pathlib import Path
++import warnings
++
++from agent.feedback import explainer as de
++from agent.feedback import circuitjs_diff as dd
++
++warnings.simplefilter("ignore")
++from agent.circuits.rl_lowpass import rl_lowpass  # noqa: E402  (real generator from your repo)
++
++BASE = rl_lowpass(1000.0)
++R_LINE = "r 400 160 400 288 0 62.0"
++L_LINE = "l 240 160 400 160 0 0.01 0.0"
++assert R_LINE in BASE and L_LINE in BASE, "generator output changed; update the test constants"
++
++
++def edit(text, old, new):
++    assert old in text
++    return text.replace(old, new)
++
++
++class DiffTests(unittest.TestCase):
++    def test_identical(self):
++        self.assertEqual(dd.diff_dumps(BASE, BASE), [])
++
++    def test_header_and_scope_changes_ignored(self):
++        cur = BASE.replace("$ 1 5.067084925144828e-07", "$ 1 9.9e-07")
++        cur = cur.replace("o 0 64 0 2", "o 0 32 0 2")
++        self.assertEqual(dd.diff_dumps(BASE, cur), [])
++
++    def test_component_count(self):
++        self.assertEqual(dd.component_count(BASE), 3)  # sweep source, inductor, resistor
++
++    def test_value_change(self):
++        items = dd.diff_dumps(BASE, edit(BASE, R_LINE, "r 400 160 400 288 0 6.2"))
++        self.assertEqual(len(items), 1)
++        i = items[0]
++        self.assertEqual((i.label, i.kind, i.param, i.old, i.new, i.unit),
++                         ("resistor 1", "changed", "resistance", 62.0, 6.2, "ohm"))
++        self.assertAlmostEqual(i.pct_change, -90.0)
++
++    def test_two_value_changes(self):
++        cur = edit(edit(BASE, R_LINE, "r 400 160 400 288 0 6.2"), L_LINE, "l 240 160 400 160 0 0.1 0.0")
++        labels = sorted(i.label for i in dd.diff_dumps(BASE, cur))
++        self.assertEqual(labels, ["inductor 1", "resistor 1"])
++
++    def test_removed_component(self):
++        items = dd.diff_dumps(BASE, BASE.replace(R_LINE + "\n", ""))
++        self.assertEqual([(i.label, i.kind, i.old) for i in items], [("resistor 1", "removed", 62.0)])
++
++    def test_added_component(self):
++        cur = BASE.replace("g 400 288 400 320 0", "r 600 400 600 528 0 1000.0\ng 400 288 400 320 0")
++        items = dd.diff_dumps(BASE, cur)
++        self.assertEqual([(i.label, i.kind, i.new, i.unit) for i in items],
++                         [("new resistor 1", "added", 1000.0, "ohm")])
++
++    def test_small_move_is_topology_item(self):
++        items = dd.diff_dumps(BASE, edit(BASE, R_LINE, "r 416 160 416 288 0 62.0"))
++        self.assertEqual([(i.label, i.kind) for i in items], [("resistor 1", "topology")])
++        self.assertIn("moved", items[0].note)
++
++    def test_move_and_value_change_reported_together(self):
++        items = dd.diff_dumps(BASE, edit(BASE, R_LINE, "r 416 160 416 288 0 6.2"))
++        self.assertEqual(sorted(i.kind for i in items), ["changed", "topology"])
++
++    def test_far_move_is_removed_plus_added(self):
++        items = dd.diff_dumps(BASE, edit(BASE, R_LINE, "r 2000 1000 2000 1128 0 62.0"))
++        self.assertEqual(sorted(i.kind for i in items), ["added", "removed"])
++
++    def test_wire_changes_are_summed(self):
++        items = dd.diff_dumps(BASE, BASE + "w 0 0 16 0 0\nw 16 0 32 0 0\n")
++        self.assertEqual([(i.label, i.kind) for i in items], [("wiring", "topology")])
++        self.assertIn("0 wire segment(s) removed and 2 added", items[0].note)
++
++    def test_wire_direction_does_not_matter(self):
++        a = BASE + "w 0 0 16 0 0\n"
++        b = BASE + "w 16 0 0 0 0\n"
++        self.assertEqual(dd.diff_dumps(a, b), [])
++
++    def test_dialect_mismatch_raises(self):
++        xml = '<cir><r x="0 0 0 16" f="0" r="62"/></cir>'
++        with self.assertRaises(ValueError):
++            dd.diff_dumps(BASE, xml)
++
++    def test_xml_value_change(self):
++        a = '<cir><r x="0 0 0 16" f="0" r="62"/></cir>'
++        b = '<cir><r x="0 0 0 16" f="0" r="6.2"/></cir>'
++        items = dd.diff_dumps(a, b)
++        self.assertEqual([(i.label, i.param, i.old, i.new) for i in items],
++                         [("resistor 1", "r", 62.0, 6.2)])
++
++
++class EndToEnd(unittest.TestCase):
++    def test_through_explainer(self):
++        items = dd.diff_dumps(BASE, edit(BASE, R_LINE, "r 400 160 400 288 0 6.2"))
++        baseline = {"circuit_type": "rl_lowpass", "spec": {"cutoff_hz": 1000},
++                    "component_count": dd.component_count(BASE)}
++        calls = []
++
++        def llm(prompt):
++            calls.append(prompt)
++            return "Resistor 1 went from 62 ohm to 6.2 ohm, so the cutoff likely drops."
++
++        r = de.explain_changes(baseline, items, llm, docstring="R sets the cutoff.")
++        self.assertEqual(r["source"], "llm")
++        self.assertIn("resistor 1: resistance changed from 62ohm to 6.2ohm (-90.0%", calls[0])
++        self.assertTrue(r["text"].endswith(de.DISCLAIMER))
++
++    def test_invented_number_still_rejected(self):
++        items = dd.diff_dumps(BASE, edit(BASE, R_LINE, "r 400 160 400 288 0 6.2"))
++        r = de.explain_changes({"circuit_type": "x", "spec": {}, "component_count": 3}, items,
++                               lambda p: "Resistor 1 changed and the cutoff is now 1.6 kHz.")
++        self.assertEqual(r["source"], "fallback")
++
++    def test_unrelated_wiring_does_not_make_it_huge(self):
++        items = dd.diff_dumps(BASE, BASE + "w 0 0 16 0 0\n")
++        r = de.explain_changes({"circuit_type": "x", "spec": {}, "component_count": 3}, items,
++                               lambda p: "Some wiring was added, so connections have changed.")
++        self.assertEqual(r["source"], "llm")
++
++
++if __name__ == "__main__":
++    unittest.main()
++
++
++class SessionFlowTests(unittest.TestCase):
++    """The same flow /explain-changes runs, for the circuitjs target (no FastAPI, fake model)."""
++
++    def test_edit_is_explained_with_the_generators_docstring(self):
++        import tempfile
++        from agent.feedback import explain, record_baseline
++        prompts = []
++
++        def llm(prompt):
++            prompts.append(prompt)
++            return "The resistor went from 62 ohm to 6.2 ohm."
++
++        with tempfile.TemporaryDirectory() as out:
++            self.assertTrue(record_baseline(out, "circuitjs", "s1",
++                                            {"circuit": "rl_lowpass", "arguments": {"cutoff_hz": 1000.0}, "netlist": BASE}))
++            cur = BASE.replace(R_LINE, "r 400 160 400 288 0 6.2")
++            res = explain(out, "circuitjs", "s1", cur, {"rl_lowpass": rl_lowpass}, llm)
++        self.assertEqual((res["source"], res["n_changes"]), ("llm", 1))
++        self.assertIn("cutoff_hz", prompts[0])
++        self.assertIn(de.DISCLAIMER, res["text"])
++
++    def test_spice_text_against_a_circuitjs_baseline_is_a_message_not_a_crash(self):
++        import tempfile
++        from agent.feedback import explain, record_baseline
++        with tempfile.TemporaryDirectory() as out:
++            record_baseline(out, "circuitjs", "s1", {"circuit": "rl_lowpass", "arguments": {}, "netlist": BASE})
++            res = explain(out, "circuitjs", "s1", "title\nR1 a b 1k\n.end\n", {}, lambda p: "x")
++        self.assertEqual(res["source"], "compare_error")
++
++
++class RealExportTests(unittest.TestCase):
++    """The repo's own tests/*.txt are real CircuitJS exports (custom models, scopes, subcircuits, many part types)."""
++    FILES = sorted((Path(__file__).resolve().parents[2] / "tests").glob("*.txt"))
++
++    def test_every_real_export_diffs_cleanly_against_itself(self):
++        if not self.FILES:
++            self.skipTest("no tests/*.txt exports found")
++        for f in self.FILES:
++            text = f.read_text(encoding="utf-8", errors="replace")
++            self.assertEqual(dd.diff_dumps(text, text), [], f.name)
++
++    def test_a_resistor_edit_in_a_real_export_is_one_change(self):
++        import re
++        n = 0
++        for f in self.FILES:
++            text = f.read_text(encoding="utf-8", errors="replace")
++            m = re.search(r"(?m)^r (-?\d+ -?\d+ -?\d+ -?\d+ \d+) ([0-9.eE+-]+)\s*$", text)
++            if not m:
++                continue
++            n += 1
++            items = dd.diff_dumps(text, text.replace(m.group(0), f"r {m.group(1)} {float(m.group(2)) * 2}", 1))
++            self.assertEqual([(i.kind, i.param) for i in items], [("changed", "resistance")], f.name)
++        self.assertGreater(n, 0)
++
++    def test_custom_model_edit_is_reported_without_listing_its_body(self):
++        f = next((p for p in self.FILES if p.name == "fullrect-ex.txt"), None)
++        if f is None:
++            self.skipTest("fullrect-ex.txt not found")
++        text = f.read_text(encoding="utf-8")
++        items = dd.diff_dumps(text, text.replace("DiodeElm\\s3", "DiodeElm\\s9"))
++        self.assertEqual([(i.label, i.kind, i.param) for i in items], [("model fullrect", "changed", "definition")])
++
++
++class LiveStateTests(unittest.TestCase):
++    """Capacitor voltage and inductor current are rewritten every simulation step; they are not user edits."""
++
++    def test_capacitor_voltage_drift_is_not_a_change(self):
++        from agent.circuits import phase_shift_oscillator
++        base = phase_shift_oscillator()
++        drift = base.replace("5e-07 11.203419848405368", "5e-07 3.3").replace("5e-07 2.5297194011701425", "5e-07 -1.2")
++        self.assertEqual(dd.diff_dumps(base, drift), [])
++
++    def test_real_edit_is_still_the_only_change_when_state_drifts(self):
++        from agent.circuits import phase_shift_oscillator
++        base = phase_shift_oscillator()
++        cur = base.replace("5e-07 11.203419848405368", "5e-07 3.3").replace("31900.000000000004", "63800.0")
++        items = dd.diff_dumps(base, cur)
++        self.assertEqual([(i.label, i.param) for i in items], [("resistor 4", "resistance")])
++
++    def test_inductor_current_drift_is_not_a_change(self):
++        self.assertEqual(dd.diff_dumps(BASE, BASE.replace(L_LINE, "l 240 160 400 160 0 0.01 0.37")), [])
++
++
++class RewrittenByCircuitJSTests(unittest.TestCase):
++    """What a real workspace did to the generator's text (seen in a user's log): capacitor lines gained default fields and
++    flag bits, the op-amp line gained a field and a live value, numbers lost their '.0'."""
++
++    @staticmethod
++    def rewrite(text):
++        out = []
++        for line in text.split("\n"):
++            t = line.split()
++            if t and t[0] == "c":
++                line = f"c {t[1]} {t[2]} {t[3]} {t[4]} 4 {t[6]} {float(t[7]) * 0.5} 0.001 0"
++            elif t and t[0] == "a":
++                line = f"a {t[1]} {t[2]} {t[3]} {t[4]} 8 15 -15 1000000 0.4129 0 100000"
++            elif t and t[0] == "r":
++                line = " ".join(t[:6]) + f" {int(float(t[6]))}" if float(t[6]) == int(float(t[6])) else line
++            out.append(line)
++        return "\n".join(out)
++
++    def setUp(self):
++        from agent.circuits import phase_shift_oscillator
++        self.gen = phase_shift_oscillator()
++        self.rw = self.rewrite(self.gen)
++        self.edit = self.rw.replace(" 31900.000000000004", " 63800").replace("r 400 320 496 320 0 31900", "r 400 320 496 320 0 63800")
++
++    def test_the_rewrite_really_looks_different_to_the_old_diff_rules(self):
++        # flags 0 -> 4 / 8 are not state: against the generator's text they still differ (that is why a snapshot is needed)
++        self.assertGreater(len(dd.diff_dumps(self.gen, self.rw)), 0)
++
++    def test_with_the_import_snapshot_only_the_edit_is_reported(self):
++        import tempfile
++        from agent.feedback import explain, record_baseline, record_workspace_baseline
++        with tempfile.TemporaryDirectory() as out:
++            self.assertTrue(record_baseline(out, "circuitjs", "s1", {"circuit": "phase_shift_oscillator", "arguments": {}, "netlist": self.gen}))
++            self.assertTrue(record_workspace_baseline(out, "circuitjs", "s1", self.rw))
++            res = explain(out, "circuitjs", "s1", self.edit, {}, lambda p: "The feedback resistor went from 31.9k to 63.8k ohm.")
++        self.assertEqual((res["n_changes"], res["source"]), (1, "llm"))
++        self.assertEqual(len(res["changes"]), 1)
++
++    def test_without_the_snapshot_flag_bits_added_by_circuitjs_are_not_reported(self):
++        import tempfile
++        from agent.feedback import explain, record_baseline
++        with tempfile.TemporaryDirectory() as out:
++            record_baseline(out, "circuitjs", "s1", {"circuit": "phase_shift_oscillator", "arguments": {}, "netlist": self.gen})
++            res = explain(out, "circuitjs", "s1", self.edit, {}, lambda p: "The feedback resistor went from 31.9k to 63.8k ohm.")
++        self.assertEqual((res["n_changes"], res["source"]), (1, "llm"))
++
++    def test_a_new_generation_drops_the_old_snapshot(self):
++        import tempfile
++        from agent.feedback import explain, record_baseline, record_workspace_baseline
++        with tempfile.TemporaryDirectory() as out:
++            c = {"circuit": "phase_shift_oscillator", "arguments": {}, "netlist": self.gen}
++            record_baseline(out, "circuitjs", "s1", c)
++            record_workspace_baseline(out, "circuitjs", "s1", self.rw)
++            record_baseline(out, "circuitjs", "s1", c)                      # regenerated, not imported yet
++            from agent.feedback import session
++            self.assertIsNone(session._load_workspace_baseline(out, "circuitjs", "s1"))
++
++    def test_snapshot_needs_a_generated_circuit_first(self):
++        import tempfile
++        from agent.feedback import record_workspace_baseline
++        with tempfile.TemporaryDirectory() as out:
++            self.assertFalse(record_workspace_baseline(out, "circuitjs", "s1", self.rw))
+diff --git a/add/tests/test_feedback_explainer.py b/add/tests/test_feedback_explainer.py
+new file mode 100644
+index 0000000..5c24603
+--- /dev/null
++++ b/add/tests/test_feedback_explainer.py
+@@ -0,0 +1,214 @@
++import os
++import tempfile
++import unittest
++
++from agent.feedback import explainer as de
++from agent.feedback.explainer import DiffItem
++
++
++SPEC = {"circuit": "rc_low_pass", "cutoff_hz": 1000, "gain": 1}
++BASE = {"circuit_type": "rc_low_pass", "spec": SPEC, "component_count": 4}
++
++
++def R1_change():
++    return DiffItem("R1", "changed", "resistance", 10000, 1000, "ohm")
++
++
++class FakeLLM:
++    def __init__(self, *replies):
++        self.replies = list(replies)
++        self.calls = 0
++        self.last_prompt = ""
++
++    def __call__(self, prompt):
++        self.calls += 1
++        self.last_prompt = prompt
++        r = self.replies.pop(0) if self.replies else self.replies_default
++        if isinstance(r, Exception):
++            raise r
++        return r
++
++    replies_default = ""
++
++
++class NumberTests(unittest.TestCase):
++    def test_fmt_si(self):
++        self.assertEqual(de.fmt_si(10000), "10k")
++        self.assertEqual(de.fmt_si(4.7e-6), "4.7u")
++        self.assertEqual(de.fmt_si(0), "0")
++
++    def test_parse_units(self):
++        self.assertEqual(de.parse_numbers("10k"), [10000.0])
++        self.assertEqual(de.parse_numbers("10 kohm"), [10000.0])
++        self.assertEqual(de.parse_numbers("10 kΩ"), [10000.0])
++        self.assertAlmostEqual(de.parse_numbers("4.7uF")[0], 4.7e-6)
++        self.assertEqual(de.parse_numbers("2.2Meg"), [2.2e6])
++        self.assertEqual(de.parse_numbers("-90.0%"), [-90.0])
++        self.assertEqual(de.parse_numbers("5 resistors"), [5.0])
++
++    def test_pct_and_ratio(self):
++        i = R1_change()
++        self.assertAlmostEqual(i.pct_change, -90.0)
++        self.assertAlmostEqual(i.ratio, 0.1)
++
++    def test_pct_none_when_not_numeric_or_zero_old(self):
++        self.assertIsNone(DiffItem("U1", "changed", "type", "LM741", "LM358").pct_change)
++        self.assertIsNone(DiffItem("R2", "changed", "resistance", 0, 5).pct_change)
++
++    def test_bad_kind(self):
++        with self.assertRaises(ValueError):
++            DiffItem("R1", "edited")
++
++
++class GuardTests(unittest.TestCase):
++    def setUp(self):
++        self.items = [R1_change()]
++
++    def test_accepts_numbers_from_diff_in_any_format(self):
++        for txt in ["R1 went from 10k to 1k.",
++                    "R1 went from 10000 ohm to 1000 ohm.",
++                    "R1 went from 10 kΩ to 1 kΩ, a drop of 90%.",
++                    "R1 dropped by 90.0 percent."]:
++            ok, bad = de.check_numbers(txt, self.items, SPEC)
++            self.assertTrue(ok, (txt, bad))
++
++    def test_rejects_invented_number(self):
++        ok, bad = de.check_numbers("The cutoff moves to about 1.6 kHz.", self.items, SPEC)
++        self.assertFalse(ok)
++        self.assertIn(1600.0, bad)
++
++    def test_rejects_rounded_far_off(self):
++        ok, _ = de.check_numbers("R1 dropped by 85%.", self.items, SPEC)
++        self.assertFalse(ok)
++
++    def test_label_digits_are_not_numbers(self):
++        ok, bad = de.check_numbers("R1 and C12 are involved.", [DiffItem("R1", "changed", "r", 1, 2),
++                                                               DiffItem("C12", "removed", old=5)], None)
++        self.assertTrue(ok, bad)
++
++    def test_spec_numbers_allowed(self):
++        ok, _ = de.check_numbers("You asked for a 1 kHz cutoff.", self.items, SPEC)
++        self.assertTrue(ok)
++
++    def test_list_markers_ignored(self):
++        ok, _ = de.check_numbers("1. R1 went from 10k to 1k.", self.items, SPEC)
++        self.assertTrue(ok)
++
++    def test_no_numbers_is_ok(self):
++        ok, _ = de.check_numbers("R1 became smaller, so the cutoff likely rises.", self.items, SPEC)
++        self.assertTrue(ok)
++
++
++class RuleTests(unittest.TestCase):
++    def test_no_baseline_skips_llm(self):
++        llm = FakeLLM("x")
++        r = de.explain_changes(None, [R1_change()], llm)
++        self.assertEqual(r["source"], "no_baseline")
++        self.assertEqual(r["text"], de.NO_BASELINE_MSG)
++        self.assertEqual(llm.calls, 0)
++
++    def test_no_change_skips_llm(self):
++        llm = FakeLLM("x")
++        r = de.explain_changes(BASE, [], llm)
++        self.assertEqual(r["source"], "no_change")
++        self.assertEqual(llm.calls, 0)
++
++    def test_huge_diff_skips_llm(self):
++        items = [DiffItem(f"R{i}", "removed", old=i) for i in range(6)]  # 6 > max(5, 2)
++        llm = FakeLLM("x")
++        r = de.explain_changes(BASE, items, llm)
++        self.assertEqual(r["source"], "huge_diff")
++        self.assertIn("different circuit", r["text"])
++        self.assertIn(de.DISCLAIMER, r["text"])
++        self.assertEqual(llm.calls, 0)
++
++    def test_threshold_scales_with_baseline_size(self):
++        big = dict(BASE, component_count=40)  # threshold 20
++        items = [DiffItem(f"R{i}", "removed", old=i) for i in range(12)]
++        llm = FakeLLM("R0 and others were removed.")
++        r = de.explain_changes(big, items, llm)
++        self.assertNotEqual(r["source"], "huge_diff")
++
++    def test_good_answer_gets_disclaimer_appended(self):
++        llm = FakeLLM("R1 went from 10k to 1k, so the cutoff likely rises.")
++        r = de.explain_changes(BASE, [R1_change()], llm)
++        self.assertEqual(r["source"], "llm")
++        self.assertTrue(r["text"].endswith(de.DISCLAIMER))
++        self.assertEqual(r["text"].count(de.DISCLAIMER), 1)
++
++    def test_disclaimer_not_duplicated(self):
++        llm = FakeLLM("R1 went from 10k to 1k. " + de.DISCLAIMER)
++        r = de.explain_changes(BASE, [R1_change()], llm)
++        self.assertEqual(r["text"].count(de.DISCLAIMER), 1)
++
++    def test_bad_number_retries_then_succeeds(self):
++        llm = FakeLLM("The cutoff is now 1.6 kHz.", "R1 went from 10k to 1k.")
++        r = de.explain_changes(BASE, [R1_change()], llm)
++        self.assertEqual((r["source"], r["attempts"], llm.calls), ("llm", 2, 2))
++
++    def test_bad_number_twice_uses_fallback(self):
++        llm = FakeLLM("Cutoff 1.6 kHz.", "Cutoff 1.7 kHz.")
++        r = de.explain_changes(BASE, [R1_change()], llm)
++        self.assertEqual(r["source"], "fallback")
++        self.assertNotIn("1.6", r["text"])
++        self.assertIn("R1: resistance changed from 10kohm to 1kohm", r["text"])
++        self.assertTrue(r["text"].endswith(de.DISCLAIMER))
++
++    def test_empty_reply_retries(self):
++        llm = FakeLLM("", "R1 went from 10k to 1k.")
++        r = de.explain_changes(BASE, [R1_change()], llm)
++        self.assertEqual(r["source"], "llm")
++
++    def test_llm_exception_falls_back(self):
++        llm = FakeLLM(RuntimeError("ollama down"))
++        r = de.explain_changes(BASE, [R1_change()], llm)
++        self.assertEqual(r["source"], "llm_error")
++        self.assertIn("R1", r["text"])
++        self.assertEqual(llm.calls, 1)
++
++    def test_prompt_contents(self):
++        llm = FakeLLM("R1 went from 10k to 1k.")
++        de.explain_changes(BASE, [R1_change()], llm, docstring="R1 and C1 set the cutoff.")
++        p = llm.last_prompt
++        self.assertIn("rc_low_pass", p)
++        self.assertIn("R1 and C1 set the cutoff.", p)
++        self.assertIn("R1: resistance changed from 10kohm to 1kohm (-90.0%, ratio 0.1)", p)
++        self.assertIn("Do not say whether the circuit still meets", p)
++
++    def test_docstring_number_is_not_allowed(self):
++        llm = FakeLLM("The cutoff 159 Hz appears.", "The cutoff 159 Hz appears.")
++        r = de.explain_changes(BASE, [R1_change()], llm,
++                               docstring="f = 159 Hz for 1k and 1uF")
++        self.assertEqual(r["source"], "fallback")
++
++
++class StoreTests(unittest.TestCase):
++    def test_roundtrip_and_overwrite(self):
++        with tempfile.TemporaryDirectory() as d:
++            path = de.baseline_path("sess 1", d)
++            self.assertIsNone(de.load_baseline(path))
++            de.save_baseline(path, "rc_low_pass", SPEC, {"elements": []}, component_count=4)
++            rec = de.load_baseline(path)
++            self.assertEqual(rec["spec"], SPEC)
++            self.assertEqual(rec["component_count"], 4)
++            de.save_baseline(path, "rl_high_pass", {"x": 1}, {"elements": []})
++            self.assertEqual(de.load_baseline(path)["circuit_type"], "rl_high_pass")
++            self.assertEqual([f for f in os.listdir(d) if f.endswith(".tmp")], [])
++
++    def test_corrupt_file_is_none(self):
++        with tempfile.TemporaryDirectory() as d:
++            path = os.path.join(d, "b.json")
++            with open(path, "w") as f:
++                f.write("{not json")
++            self.assertIsNone(de.load_baseline(path))
++            with open(path, "w") as f:
++                f.write('{"circuit_type": "x"}')  # missing spec
++            self.assertIsNone(de.load_baseline(path))
++
++    def test_session_id_cannot_escape_directory(self):
++        p = de.baseline_path("../../etc/passwd", "baselines")
++        self.assertEqual(os.path.dirname(p), "baselines")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/add/tests/test_feedback_spice.py b/add/tests/test_feedback_spice.py
+new file mode 100644
+index 0000000..849576e
+--- /dev/null
++++ b/add/tests/test_feedback_spice.py
+@@ -0,0 +1,223 @@
++"""SPICE diff and the session flow behind /explain-changes. No FastAPI, no model, no network.
++
++Fixtures (fixtures/feedback_spice.json) are real: the generators' netlists from spice_ui/tests/fixtures, and the
++canvas netlists were built by the spice_ui code itself (draw the circuit, edit it, build the netlist). The model is
++a fake that returns what the test tells it to."""
++import json
++import tempfile
++from pathlib import Path
++
++import pytest
++
++from agent.feedback import DISCLAIMER, clear_baseline, explain, record_baseline
++from agent.feedback import spice_diff as sd
++from agent.feedback.explainer import HUGE_MSG, NO_BASELINE_MSG, NO_CHANGE_MSG
++
++FIX = json.loads((Path(__file__).parent / "fixtures" / "feedback_spice.json").read_text())
++RC = FIX["generated"]["rc_lowpass"]
++AMP = FIX["amp"]
++
++
++class FakeLLM:
++    def __init__(self, reply):
++        self.reply, self.prompts = reply, []
++
++    def __call__(self, prompt):
++        self.prompts.append(prompt)
++        return self.reply(prompt) if callable(self.reply) else self.reply
++
++
++def rc_circuit():
++    return {"circuit": "rc_lowpass", "arguments": {"cutoff_hz": 1000.0}, "netlist": RC}
++
++
++def labels(items):
++    return [(i.label, i.kind, i.param) for i in items]
++
++
++# ---------------- the diff itself ----------------
++def test_identical_and_formatting_only_changes_are_not_changes():
++    assert sd.diff_netlists(RC, RC) == []
++    messy = "\n".join("  " + l.lower().replace(" ", "   ") for l in RC.splitlines()[1:])
++    assert sd.diff_netlists(RC, "title\n" + messy) == []
++
++
++def test_value_change_by_name():
++    items = sd.diff_netlists(RC, RC.replace("R1 in out 1000", "R1 in out 4.7k"))
++    assert labels(items) == [("R1", "changed", "resistance")]
++    assert (items[0].old, items[0].new, items[0].unit) == (1000.0, 4700.0, "ohm")
++    assert items[0].ratio == pytest.approx(4.7)
++
++
++def test_analysis_line_change_is_reported_as_text():
++    items = sd.diff_netlists(RC, RC.replace(".ac dec 20 10 100000", ".ac dec 20 10 200000"))
++    assert labels(items) == [(".ac", "changed", "analysis")]
++    assert "200000" in items[0].new
++
++
++def test_added_removed_and_rewired():
++    assert labels(sd.diff_netlists(RC, RC.replace("C1 out 0 1.591549431e-07\n", ""))) == [("C1", "removed", "capacitance")]
++    assert labels(sd.diff_netlists(RC, RC.replace(".ac", "R9 out 0 10k\n.ac"))) == [("R9", "added", "resistance")]
++    # C1 moved from node 'out' to node 'in': the node names are not renamed consistently, so this is a connection change
++    items = sd.diff_netlists(RC, RC.replace("C1 out 0", "C1 in 0"))
++    assert labels(items) == [("C1", "topology", "connection")]
++
++
++def test_swapped_resistor_pins_are_the_same_circuit():
++    assert sd.diff_netlists(RC, RC.replace("R1 in out 1000", "R1 out in 1000")) == []
++
++
++def test_rename_of_nodes_only_is_not_a_change():
++    renamed = RC.replace(" in ", " a ").replace(" out", " b")
++    assert sd.diff_netlists(RC, renamed) == []
++
++
++def test_subcircuit_body_is_compared_but_never_listed():
++    amp = FIX["generated"]["inverting_amplifier"]
++    items = sd.diff_netlists(amp, amp.replace("Rd inp inn 1e12", "Rd inp inn 1e9"))
++    assert labels(items) == [("subcircuit opamp", "changed", "definition")]
++    assert "1e9" not in items[0].note
++
++
++def test_empty_netlists_raise():
++    with pytest.raises(ValueError):
++        sd.diff_netlists("title\n.end\n", RC)
++    with pytest.raises(ValueError):
++        sd.diff_netlists(RC, "title\n.end\n")
++
++
++# ---------------- canvas netlists: why element ids matter ----------------
++def test_canvas_delete_without_ids_is_noisy_and_with_ids_is_exact():
++    base, cur = AMP["base"], AMP["delete"]
++    noisy = sd.diff_netlists(base, cur["text"])
++    exact = sd.diff_netlists(base, cur["text"], AMP["base_refs"], cur["refs"])
++    assert len(noisy) > 1                      # R2 is renumbered R1, so by name it looks like several edits
++    assert labels(exact) == [("R1", "removed", "resistance")]
++
++
++def test_canvas_value_edit_with_ids():
++    cur = AMP["value"]
++    items = sd.diff_netlists(AMP["base"], cur["text"], AMP["base_refs"], cur["refs"])
++    assert labels(items) == [("R1", "changed", "resistance")]
++    assert items[0].new == 4700.0
++
++
++def test_canvas_unedited_is_clean_with_ids():
++    assert sd.diff_netlists(AMP["base"], AMP["base"], AMP["base_refs"], AMP["base_refs"]) == []
++
++
++def test_new_part_with_a_colliding_name_gets_its_own_label():
++    base_refs = {"1": "V1", "6": "R1", "9": "B1", "11": "R2"}
++    cur = AMP["base"].replace(".tran", "R3 out 0 1k\n.tran")
++    refs = dict(base_refs, **{"40": "R3"})
++    assert labels(sd.diff_netlists(AMP["base"], cur, base_refs, refs)) == [("R3", "added", "resistance")]
++
++
++# ---------------- generator vs canvas text (names differ): value mode ----------------
++def test_value_mode_is_chosen_and_flagged_when_names_differ():
++    canvas = FIX["canvas_rc"]                   # V1/R1/C1 against Vin/R1/C1: most names differ or the text differs
++    mode = sd.match_mode(FIX["generated"]["butterworth_lowpass_2nd"], canvas)
++    assert mode == "value"
++
++
++# ---------------- the session flow ----------------
++@pytest.fixture
++def out():
++    with tempfile.TemporaryDirectory() as d:
++        yield d
++
++
++def run(out, netlist, llm, sid="s1", **kw):
++    return explain(out, "spice", sid, netlist, {}, llm, **kw)
++
++
++def test_no_baseline(out):
++    llm = FakeLLM("never called")
++    res = run(out, RC, llm)
++    assert (res["source"], res["text"], llm.prompts) == ("no_baseline", NO_BASELINE_MSG, [])
++
++
++def test_no_change_does_not_call_the_model(out):
++    assert record_baseline(out, "spice", "s1", rc_circuit())
++    llm = FakeLLM("never called")
++    res = run(out, RC, llm)
++    assert (res["source"], res["text"], llm.prompts) == ("no_change", NO_CHANGE_MSG, [])
++
++
++def test_llm_explanation_uses_diff_spec_and_disclaimer(out):
++    record_baseline(out, "spice", "s1", rc_circuit())
++    llm = FakeLLM("R1 went from 1k to 4.7k ohm. The cutoff is likely lower.")
++    res = run(out, RC.replace("R1 in out 1000", "R1 in out 4.7k"), llm)
++    assert res["source"] == "llm" and res["n_changes"] == 1
++    assert res["text"].endswith(DISCLAIMER)
++    prompt = llm.prompts[0]
++    assert "cutoff_hz" in prompt and "R1" in prompt and "4.7k" in prompt
++
++
++def test_invented_number_falls_back_to_code_written_list(out):
++    record_baseline(out, "spice", "s1", rc_circuit())
++    llm = FakeLLM("R1 changed from 1k to 4.7k, so the cutoff moves to about 340 Hz.")
++    res = run(out, RC.replace("R1 in out 1000", "R1 in out 4.7k"), llm)
++    assert res["source"] == "fallback" and "340" not in res["text"] and "R1" in res["text"]
++    assert res["text"].endswith(DISCLAIMER) and len(llm.prompts) == 2       # one retry, then the fallback
++
++
++def test_a_different_circuit_is_not_itemised(out):
++    record_baseline(out, "spice", "s1", rc_circuit())
++    llm = FakeLLM("never called")
++    res = run(out, FIX["generated"]["butterworth_lowpass_2nd"], llm)
++    assert res["source"] == "huge_diff" and res["text"] == HUGE_MSG and llm.prompts == []
++
++
++def test_canvas_path_end_to_end(out):
++    record_baseline(out, "spice", "s1", {"circuit": "inverting_amplifier", "arguments": {"gain": 3.0},
++                                          "netlist": FIX["generated"]["inverting_amplifier"]})
++    cur = AMP["value"]
++    llm = FakeLLM("R1 changed from 1k to 4.7k ohm.")
++    res = run(out, cur["text"], llm, refs=cur["refs"], baseline_netlist=AMP["base"], baseline_refs=AMP["base_refs"])
++    assert res["source"] == "llm" and res["n_changes"] == 1
++    assert "compared by value only" not in res["text"]
++
++
++def test_value_mode_caveat_is_added_by_code(out):
++    record_baseline(out, "spice", "s1", {"circuit": "inverting_amplifier", "arguments": {"gain": 3.0},
++                                          "netlist": FIX["generated"]["inverting_amplifier"]})
++    cur = AMP["value"]["text"]                   # canvas text with no id maps: parts are matched by value
++    res = run(out, cur, FakeLLM("One resistor changed from 1k to 4.7k ohm."))
++    assert res["source"] == "llm" and "compared by value only" in res["text"]
++    assert res["text"].endswith(DISCLAIMER)
++
++
++def test_compare_errors_are_messages_not_exceptions(out):
++    record_baseline(out, "spice", "s1", rc_circuit())
++    res = run(out, "title\n.end\n", FakeLLM("x"))
++    assert res["source"] == "compare_error" and "no circuit parts" in res["text"]
++    assert run(out, "   ", FakeLLM("x"))["source"] == "compare_error"
++
++
++def test_llm_exception_gives_the_plain_list(out):
++    record_baseline(out, "spice", "s1", rc_circuit())
++
++    def boom(prompt):
++        raise RuntimeError("model down")
++    res = run(out, RC.replace("R1 in out 1000", "R1 in out 4.7k"), boom)
++    assert res["source"] == "llm_error" and "R1" in res["text"] and res["text"].endswith(DISCLAIMER)
++
++
++def test_new_generation_replaces_the_baseline_and_clear_removes_it(out):
++    record_baseline(out, "spice", "s1", rc_circuit())
++    record_baseline(out, "spice", "s1", {"circuit": "x", "arguments": {}, "netlist": FIX["generated"]["butterworth_lowpass_2nd"]})
++    assert run(out, FIX["generated"]["butterworth_lowpass_2nd"], FakeLLM("x"))["source"] == "no_change"
++    clear_baseline(out, "spice", "s1")
++    assert run(out, RC, FakeLLM("x"))["source"] == "no_baseline"
++
++
++def test_sessions_and_targets_do_not_share_baselines(out):
++    record_baseline(out, "spice", "s1", rc_circuit())
++    assert run(out, RC, FakeLLM("x"), sid="s2")["source"] == "no_baseline"
++    assert explain(out, "circuitjs", "s1", RC, {}, FakeLLM("x"))["source"] == "no_baseline"
++
++
++def test_session_ids_cannot_escape_the_folder(out):
++    assert record_baseline(out, "spice", "../../evil", rc_circuit())
++    assert not any(p.name == "evil.json" for p in Path(out).parent.rglob("evil.json"))
+diff --git a/src/com/lushprojects/circuitjs1/client/AIChatbotDialog.java b/src/com/lushprojects/circuitjs1/client/AIChatbotDialog.java
+index 6708bf1..2257546 100644
+--- a/src/com/lushprojects/circuitjs1/client/AIChatbotDialog.java
++++ b/src/com/lushprojects/circuitjs1/client/AIChatbotDialog.java
+@@ -57,6 +57,7 @@ public class AIChatbotDialog extends Dialog {
+     Button sendButton;
+     Button clearButton;
+     Button importButton;
++    Button explainButton;
+     CirSim sim;
+     String lastCircuitText = null;
+     
+@@ -166,7 +167,15 @@ public class AIChatbotDialog extends Dialog {
+         inputPanel.add(inputBox);
+         inputPanel.add(sendButton);
+         inputPanel.add(clearButton);
++        explainButton = new Button(Locale.LS("Explain my changes"));
++        explainButton.addClickHandler(new ClickHandler() {
++            public void onClick(ClickEvent event) {
++                explainChanges();
++            }
++        });
++        
+         inputPanel.add(importButton);
++        inputPanel.add(explainButton);
+         mainPanel.add(inputPanel);
+         
+         // Close button
+@@ -317,10 +326,103 @@ public class AIChatbotDialog extends Dialog {
+         }
+     }
+     
++    // "Explain my changes": send the workspace circuit to the agent, which compares it with the circuit it generated
++    // in this conversation. Code finds the differences; the model only words them (see add/agent/feedback).
++    private void explainChanges() {
++        if (isWaitingForResponse) {
++            addMessageToChat("System", "Please wait for the current response to complete.", true);
++            return;
++        }
++        if (sessionId == null) {
++            addMessageToChat("System", "Generate a circuit first; there is nothing to compare against yet.", true);
++            return;
++        }
++        JSONObject requestData = new JSONObject();
++        requestData.put("session_id", new JSONString(sessionId));
++        requestData.put("target", new JSONString("circuitjs"));
++        requestData.put("netlist", new JSONString(sim.dumpCircuit()));
++        
++        sendButton.setEnabled(false);
++        explainButton.setEnabled(false);
++        isWaitingForResponse = true;
++        addMessageToChat("AI Assistant", "Comparing your circuit with the generated one...", true);
++        
++        RequestBuilder builder = new RequestBuilder(RequestBuilder.POST, RAG_API_URL + "/explain-changes");
++        builder.setHeader("Content-Type", "application/json");
++        builder.setTimeoutMillis(REQUEST_TIMEOUT_MS);
++        try {
++            builder.sendRequest(requestData.toString(), new RequestCallback() {
++                public void onResponseReceived(Request request, Response response) {
++                    removeLastMessage();
++                    sendButton.setEnabled(true);
++                    explainButton.setEnabled(true);
++                    isWaitingForResponse = false;
++                    String text = null;
++                    if (response.getStatusCode() == 200) {
++                        try {
++                            JSONObject obj = JSONParser.parseStrict(response.getText()).isObject();
++                            JSONValue t = obj == null ? null : obj.get("text");
++                            if (t != null && t.isString() != null) {
++                                text = t.isString().stringValue();
++                            }
++                        } catch (Exception e) {
++                            text = null;
++                        }
++                    }
++                    if (text == null) {
++                        addMessageToChat("AI Assistant", "Could not explain the changes (HTTP " + response.getStatusCode() + ").", true);
++                    } else {
++                        addMessageToChat("AI Assistant", formatMarkdown(text), true);
++                    }
++                }
++                
++                public void onError(Request request, Throwable exception) {
++                    removeLastMessage();
++                    sendButton.setEnabled(true);
++                    explainButton.setEnabled(true);
++                    isWaitingForResponse = false;
++                    addMessageToChat("AI Assistant", "Connection error: " + escapeHtml(String.valueOf(exception.getMessage())), true);
++                }
++            });
++        } catch (RequestException e) {
++            removeLastMessage();
++            sendButton.setEnabled(true);
++            explainButton.setEnabled(true);
++            isWaitingForResponse = false;
++            addMessageToChat("AI Assistant", "Failed to send request: " + escapeHtml(String.valueOf(e.getMessage())), true);
++        }
++    }
++    
++    // Right after "Import Circuit", tell the server what the workspace looks like. CircuitJS rewrites a circuit when it
++    // loads it, so "Explain my changes" compares against this snapshot, not against the generator's text. The server
++    // keeps it, so it survives closing the dialog or reloading the page. Failure is harmless: the explanation then
++    // falls back to the generator's text and may show differences nobody made.
++    private void sendWorkspaceBaseline(String dump) {
++        if (sessionId == null) {
++            return;
++        }
++        JSONObject requestData = new JSONObject();
++        requestData.put("session_id", new JSONString(sessionId));
++        requestData.put("target", new JSONString("circuitjs"));
++        requestData.put("netlist", new JSONString(dump));
++        RequestBuilder builder = new RequestBuilder(RequestBuilder.POST, RAG_API_URL + "/workspace-baseline");
++        builder.setHeader("Content-Type", "application/json");
++        builder.setTimeoutMillis(10000);
++        try {
++            builder.sendRequest(requestData.toString(), new RequestCallback() {
++                public void onResponseReceived(Request request, Response response) { }
++                public void onError(Request request, Throwable exception) { }
++            });
++        } catch (RequestException e) {
++            // ignored on purpose, see above
++        }
++    }
++    
+     private void importCircuit() {
+         if (lastCircuitText != null && !lastCircuitText.isEmpty()) {
+             sim.pushUndo();
+             sim.importCircuitFromText(lastCircuitText, false);
++            sendWorkspaceBaseline(sim.dumpCircuit());
+             addMessageToChat("System", "Circuit imported successfully!", true);
+             importButton.setEnabled(false);
+             lastCircuitText = null;
