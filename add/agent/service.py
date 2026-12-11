@@ -22,8 +22,8 @@ from dotenv import load_dotenv
 from ollama import Client, ChatResponse
 
 from agent.circuits import CIRCUIT_TOOLS
-from agent.cascade.tool import (INTERNAL, cascade, parallel_difference, parallel_sum, render_number,
-                                render_single)
+from agent.cascade.tool import (INTERNAL, cascade, digital_cascade, parallel_difference, parallel_sum,
+                                render_number, render_single)
 
 try:
     spice_circuits = importlib.import_module("agent.spice_circuits")   # your SPICE functions; see SPICE_TOOLS below
@@ -75,7 +75,7 @@ def build_without_buffers() -> str:
     raise ValueError("build_without_buffers runs through execute_tool_call")
 
 
-available_functions = {fn.__name__: fn for fn in [*CIRCUIT_TOOLS, cascade, parallel_sum,
+available_functions = {fn.__name__: fn for fn in [*CIRCUIT_TOOLS, cascade, digital_cascade, parallel_sum,
                                                    parallel_difference, apply_fix, build_without_buffers]}
 
 # ---------------------------------------------------------------------------------------------------------
@@ -137,6 +137,8 @@ Rules:
   parameters from it; ask for any that are missing, never invent values.
   Restate the plan in one line in your reply, e.g. "Cascade: RC high-pass
   100 Hz -> RC low-pass 5 kHz -> inverting amp x10".
+- If the user wants DIGITAL blocks chained (a counter, SIPO/PISO shift register, DAC or flash ADC driving
+  another of these), call `digital_cascade` ONCE. Its reply is written by code; do not add to it.
 - After `cascade` succeeds you also receive a fact sheet containing a
   code-computed block ("Computed response of the whole chain") and "Flags".
   Report those figures exactly as given: never recompute, re-round or
@@ -276,8 +278,8 @@ def execute_tool_call(name: str, arguments: dict, generated: list, canned: list 
             warnings.simplefilter("always")
             fn = INTERNAL.get(name) if from_memory else None     # remembered calls may use code-only switches
             result = (fn or fns[name])(**arguments)
-    except (ValueError, TypeError) as e:
-        return f"Error calling {name} with {arguments}: {e}"
+    except (ValueError, TypeError, KeyError) as e:
+        return f"Error calling {name} with {arguments}: {e!r}" if isinstance(e, KeyError) else f"Error calling {name} with {arguments}: {e}"
     warns = [str(w.message) for w in caught]
 
     # Tools may return text, (text, note) - the 555 generators and cascade -
@@ -395,7 +397,7 @@ def _run_turn(messages: list) -> tuple[str, list[dict]]:
         for tc in response.message.tool_calls:
             before = len(canned_step)
             result = execute_tool_call(
-                tc.function.name, dict(tc.function.arguments), generated, canned_step
+                tc.function.name, tc.function.arguments, generated, canned_step
             )
             messages.append(
                 {"role": "tool", "tool_name": tc.function.name, "content": result}
