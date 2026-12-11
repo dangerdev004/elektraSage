@@ -56,7 +56,7 @@ npm run build     # production build into dist/
 ## Model library (your own SPICE models)
 
 Put SPICE model files in the `models/` folder next to `package.json` (or set `MODELS_DIR`). Supported
-extensions: `.lib .mod .model .cir .sp .spi .inc .txt`. `models/generic.lib` ships as an example; those
+extensions: `.lib .mod .model .cir .sp .spi .inc .sub .txt`. `models/generic.lib` ships as an example; those
 are simple generic parameter sets I wrote, **not manufacturer models of real parts**.
 
 1. Add a file, then Simulation > Model Library... > Refresh to see what was found.
@@ -280,3 +280,152 @@ other than sine and clock.
 Example: Circuits > Digital > D flip-flop (clocked sampling). Set Analysis to Transient, step 20u, stop 20m.
 Pull-down resistors on SET and RST matter: an open switch is 1 GOhm to 5 V, which a logic input still reads
 as HIGH unless something pulls the net down.
+
+## Export and print
+
+File > Export As Image saves a PNG (2x size), Copy Circuit Image to Clipboard puts the same PNG on the clipboard,
+Export As SVG saves a vector file, and Print (Ctrl+P) prints the circuit as a vector page. All of them redraw the
+circuit in black on white with no grid, selection colour or drag handles, with a margin around it. Value labels
+and node labels follow the same options as the canvas. Copying to the clipboard needs localhost or https and a
+browser that allows it; Export As Image is the fallback.
+
+## Logic Input and Logic Output
+
+Logic Input is a clickable source: click it to toggle 0 / 1 (it drives its net with 0 V or the logic high level,
+default 5 V). Logic Output is a lamp that reads its net from the last result: lit with a 1 when the net is above
+half the logic level, 0 when below, and "?" when there is no result or the circuit has changed since the run.
+For a transient run the lamp shows the value at the last time point. Clicking an input re-runs the simulation
+when a result is already on screen. Example: Circuits > Digital > NAND gate with logic inputs (run it once
+with Analysis set to Operating Point).
+
+## SPICE directives
+
+Draw > Outputs and Labels > SPICE Directive (shortcut `.`) places a text block. Double-click it to edit. Only these
+commands are accepted: `.param .model .options .option .ic .nodeset .temp .global .func .meas .measure`. Lines
+starting with `+` continue the previous line; `*` starts a comment. Analysis commands (`.tran`, `.ac`, ...) are
+refused because the analysis comes from Simulation > Analysis Setup; element lines are refused too. The same check
+runs in the editor and in the netlist builder, and the server independently refuses `.control`, `.include`, shell
+and file-access constructs.
+
+## Model library files
+
+Simulation > Model Library lists every `.model` and `.subckt` found in the `models/` folder. Upload... adds files
+(`.lib .mod .model .cir .sp .spi .inc .sub .txt`, up to 5 MB); a name that already exists asks before replacing. Uploads
+containing `.control`, `.include` with a path, `file=` or similar are refused. You can also copy files into the
+folder and press Refresh.
+
+## Subcircuits from the library
+
+Draw > Outputs and Labels > Subcircuit (from library) places a block. Double-click it and pick a `.subckt`; the
+block's pins are taken from the definition, in SPICE order (first half down the left side, the rest down the right),
+and `PARAMS:` values can be overridden (blank = the subcircuit's default). The netlist gets
+`X1 <nodes> NAME param=value` and the server includes the library file. The pin list is saved in the circuit file;
+if the library file later changes its pin count the netlist builder asks you to pick the subcircuit again.
+Limits: pins are not reordered or moved around, parameters must be numbers, and nested subcircuits work only inside
+the library file's own definitions. Packing your own circuit into a block is the next step.
+
+## Labeled nodes
+
+Draw > Outputs and Labels > Labeled Node is a one-pin flag. Double-click it to set the name. Labels with the same
+name are the same net even with no wire between them (names are case-insensitive, as in SPICE), and that name is used
+in the netlist and results (`v(vcc)` instead of `v(n3)`). A label named `0` or `gnd` connects to ground. Errors are
+reported for an empty or invalid name, a name like `n3` / `d_x` / `z_x` (reserved for automatic names), and a wire
+that joins two different label names. Unlabeled nets keep the automatic names n1, n2, ...
+
+## Packing your own circuit as a subcircuit
+
+Mark the pins with Draw > Outputs and Labels > Subcircuit Port (name each one; ports with the same name are one pin),
+then File > Pack As Subcircuit... Choose a name and Save to library: the circuit is written as `<name>.lib` in the
+models folder as a `.subckt` whose pins are the ports, top to bottom then left to right (the preview shows the text).
+It then appears in the Subcircuit block's list. No ground is needed inside the circuit; ground (0) is shared with the
+outside. Not supported yet: circuits that contain Subcircuit blocks, digital parts, library models or SPICE
+Directives (all refused with a message). The block keeps no link to the canvas: edit the circuit, pack again with the
+same name and choose Replace. Existing blocks pick up the new definition on the next run; if the pin count changed,
+re-pick it in the block's dialog.
+
+## Results window
+
+The results area is hidden until you press RUN. It then opens as a floating window: drag the header to move it,
+drag any edge or corner to resize it, **Dock** snaps it to the bottom of the canvas (drag its top edge to resize),
+**Undock** floats it again, and ✕ hides it. View > Show Results toggles it. Floating/docked state, position and size
+are remembered in the browser (localStorage) between sessions.
+
+## Side panel and chat
+
+Drag the left edge of the side panel to resize it (150 px up to 60% of the window); » folds it away completely and «
+brings it back. Width and collapsed state are remembered. The chat at the bottom of the panel talks to your own
+model through the local server, which forwards to an OpenAI-compatible endpoint (Ollama, LM Studio, llama.cpp, vLLM, ...):
+
+    CHAT_URL=http://localhost:11434/v1/chat/completions CHAT_MODEL=llama3 npm run server
+
+`CHAT_API_KEY` is optional (sent as a Bearer token). The endpoint is set only by these environment variables, never by the
+browser. "Send circuit netlist" attaches the current netlist as context. The reply is read from
+`choices[0].message.content` (Ollama's `message.content` also works); no streaming yet. The conversation is kept in memory
+only. If your agent uses a different request format, change `askModel` in `server/server.mjs`.
+
+## Pin labels
+
+Options > Show Pin Labels (off by default) writes small pin names next to the pins: A/K on diodes, LEDs and Zeners;
+B/C/E on bipolar transistors; G/D/S on MOSFETs; −/+/OUT on op-amps (swapped for the "+ on top" op-amp); and the pin
+number (1, 2, ...) on Subcircuit blocks, whose names are always drawn inside the block. The labels also appear in the
+PNG/SVG/print exports. Other parts do not have pin labels yet.
+
+## Renaming subcircuit pins
+
+Double-click a Subcircuit block: under the subcircuit picker there is a table with one row per SPICE pin. Type the
+label you want on the block (GND, TRIGGER, THRESHOLD, ...); blank keeps the SPICE name. Labels are saved with the
+circuit and are display-only: the netlist still uses the file's pin order. They apply to that block only, so each
+placed 555 needs its own labels (copy and paste a labelled block to reuse them). Labels are limited to 24 characters
+and are squeezed to fit next to the pin.
+
+## Meters and probes
+
+Draw > Outputs and Labels has three two-terminal meters. After RUN their reading is shown beside them (operating
+point: the value; transient and DC sweep: the last point; AC: the magnitude at the last frequency). The reading
+disappears when the circuit changes, until you run again.
+
+- **Voltmeter/Scope Probe (V):** measures the voltage across its two terminals. It adds nothing to the SPICE circuit; its
+  trace `v(p1)`, `v(p2)`, ... is computed from the node voltages and appears in the results list, so it plots like any node.
+- **Ammeter (A):** a 0 V source in series (`vam1 a b DC 0`); reads the current flowing from its first terminal to its
+  second. Its trace is `i(vam1)`. Put it in the wire path of the branch you want to measure.
+- **Ohmmeter (Ω):** pushes a 1 mA test current through its terminals and shows voltage / 1 mA. It does not switch the
+  rest of the circuit off, so you get a warning when sources are present. Remove or short the sources to read a plain
+  resistance. It only makes sense as an operating-point reading.
+
+## Parameters with library models, and .param
+
+With a library model selected for a MOSFET, the model's own parameters (VTO, KP, ...) come from the library, but
+**W and L stay editable**: they belong to the instance and are written on the `M` line. Any numeric field of the generic
+parameter dialogs also accepts `{name}` or `{expression}` (LTspice style) referring to a `.param` defined in a SPICE
+Directive part, for example a directive `.param wval=2u` and W = `{wval}`. Only letters, digits, `_ + - * / ( ) .` and
+spaces are allowed inside the braces. Not supported: `.step` (ngspice has no such command; stepping a value means
+running once per value), and changing the model parameters of a library model per part.
+
+## Model parameters and instance parameters (as in LTspice)
+
+A part with a library model keeps the model's own numbers (VTO, KP, BF, IS ...): they live in the `.model` line in the
+library file, are shared by every part using that model, and are greyed out in the dialog. What you can set on one part
+only are its *instance* parameters, written on the device line after the model name: MOSFET `W L AD AS PD PS M`,
+diode and BJT `AREA M` (for example `M1 d g s b CMOSN W=10u L=0.18u M=2`). Empty = ngspice's default. To change a model
+number itself, edit the model text in the library file (or copy the model under a new name), as in LTspice.
+
+## Directives work like LTspice
+
+A SPICE Directive block is where you type SPICE text. It accepts `.param .model .options .ic .nodeset .temp .global .func .meas`
+and **one analysis command: `.op`, `.tran`, `.ac` or `.dc`**. When a directive has an analysis command it replaces
+Simulation > Analysis Setup (the side panel shows "... (directive)"); with none, Analysis Setup applies. The directive
+dialog has Insert buttons for the common lines. `.step` is not available because ngspice has no `.step` command; `.noise`,
+`.tf` and the others are not supported yet.
+
+Part fields can use a parameter by name, as in LTspice: define `.param wval=1u` in a directive, then type `wval` (or `{wval}`
+or `{2*wval}`) in a part's W field. A name that was never defined gives an error naming it. Connection warnings ("only one
+connection") are shown only once there are no errors, because a part with an error is skipped and its neighbours would
+otherwise look unconnected.
+
+## Unrestricted SPICE (container use)
+
+By default the server refuses ngspice's own commands (`.control`, `.include`, `.lib`, `shell`, `write`, quotes in lines...) because a circuit file from someone else could otherwise run commands on your computer when you press RUN. When the server runs inside a container that holds nothing you mind losing, start it with
+
+    SPICE_UNRESTRICTED=1 node server/server.mjs
+
+The setting lives on the server only (a browser cannot turn it on). The editor then passes SPICE Directive text through as typed, and shows a red banner. Notes: `.end` is still refused (it would cut the circuit short), `.step` still does not exist in ngspice, and library file uploads keep their own checks. In Docker, mount only the models folder, run as a non-root user, and do not expose the port beyond the machine that needs it: in this mode anyone who can reach the server can run commands inside the container.

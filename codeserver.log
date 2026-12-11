@@ -22,14 +22,14 @@ Compile with -strict or with -logLevel set to TRACE or DEBUG to see all errors.
                   [WARN] Detected warnings related to 'com.google.gwt.editor.client.SimpleBeanEditorDriver'.   Are validation-api-<version>.jar and validation-api-<version>-sources.jar on the classpath?
                   Specify -logLevel DEBUG to see all errors.
                   [WARN] Unknown type 'com.google.gwt.editor.client.SimpleBeanEditorDriver' specified in deferred binding rule
-         Unification traversed 28584 fields and methods and 2370 types. 2336 are considered part of the current module and 2336 had all of their fields and methods traversed.
+         Unification traversed 28590 fields and methods and 2371 types. 2337 are considered part of the current module and 2337 had all of their fields and methods traversed.
          Warnings in com/google/gwt/emul/java/util/Arrays.java
             [WARN] Line 1782: [unusable-by-js] Type of parameter 'd1' in 'int Arrays.1methodref$compare$Type.compare(long, long)' is not usable by but exposed to JavaScript.
             [WARN] Line 1782: [unusable-by-js] Type of parameter 'd2' in 'int Arrays.1methodref$compare$Type.compare(long, long)' is not usable by but exposed to JavaScript.
          [WARN] Suppress "[unusable-by-js]" warnings by adding a `@SuppressWarnings("unusable-by-js")` annotation to the corresponding member.
          Compiling 1 permutation
             Compiling permutation 0...
-            Linking per-type JS with 2315 new/changed types.
+            Linking per-type JS with 2316 new/changed types.
             Source Maps Enabled
          Compile of permutations succeeded
          Compilation succeeded -- 10.193s
