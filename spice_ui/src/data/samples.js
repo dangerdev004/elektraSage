@@ -108,11 +108,61 @@ export const SAMPLES = {
       ['GroundElm', 480, 144, 480, 160],
     ],
   },
+  nand: {
+    title: 'NAND gate with logic inputs',
+    // Click A or B to toggle it 0 / 1. Run once (Analysis: Operating Point); after that every click re-runs
+    // and the lamp shows the output. The 10 k resistor only gives the circuit its ground reference.
+    elements: [
+      ['LogicInputElm', 192, 112, 176, 112],
+      ['LogicInputElm', 192, 144, 176, 144],
+      ['NandGateElm', 192, 128, 256, 128],
+      ['LogicOutputElm', 256, 128, 272, 128],
+      ['ResistorElm', 256, 128, 256, 192, '10 kΩ'],
+      ['GroundElm', 256, 192, 256, 208],
+    ],
+  },
+  timer555: {
+    title: '555 astable (built-in 555 Timer)',
+    // Ra 1 k, Rb 10 k, C 100 nF: f = 1.44 / ((Ra + 2 Rb) C), about 690 Hz. Nets are tied together by name
+    // (labeled nodes). Analysis: Transient, step 20u, stop 20m. Plot out and thr.
+    // The part is a behavioural model, not a transistor-level 555, so edge shapes and the exact frequency differ a little.
+    elements: [
+      ['TimerElm', 304, 208, 400, 208],
+      ['GroundElm', 352, 256, 352, 272],
+      ['LabeledNodeElm', 352, 160, 352, 144, 'vcc'],
+      // TRIG and THR are tied together through the net name thr; CTRL goes to the 10 nF capacitor through net ctl
+      ['WireElm', 304, 192, 272, 192], ['WireElm', 272, 192, 272, 160], ['LabeledNodeElm', 272, 160, 256, 160, 'thr'],
+      ['WireElm', 304, 208, 288, 208], ['LabeledNodeElm', 288, 208, 272, 208, 'ctl'],
+      ['WireElm', 304, 224, 272, 224], ['WireElm', 272, 224, 272, 256], ['LabeledNodeElm', 272, 256, 256, 256, 'thr'],
+      // RESET is held high, OUT is the output, DIS is the discharge pin
+      ['WireElm', 400, 192, 432, 192], ['WireElm', 432, 192, 432, 160], ['LabeledNodeElm', 432, 160, 448, 160, 'vcc'],
+      ['WireElm', 400, 208, 416, 208], ['LabeledNodeElm', 416, 208, 432, 208, 'out'],
+      ['WireElm', 400, 224, 432, 224], ['WireElm', 432, 224, 432, 256], ['LabeledNodeElm', 432, 256, 448, 256, 'dis'],
+      ['DCVoltageElm', 96, 96, 96, 160, '5 V'],
+      ['LabeledNodeElm', 96, 96, 96, 80, 'vcc'],
+      ['GroundElm', 96, 160, 96, 176],
+      ['ResistorElm', 208, 368, 208, 432, '1 kΩ'],
+      ['LabeledNodeElm', 208, 368, 208, 352, 'vcc'],
+      ['LabeledNodeElm', 208, 432, 208, 448, 'dis'],
+      ['ResistorElm', 320, 368, 320, 432, '10 kΩ'],
+      ['LabeledNodeElm', 320, 368, 320, 352, 'dis'],
+      ['LabeledNodeElm', 320, 432, 320, 448, 'thr'],
+      ['CapacitorElm', 448, 368, 448, 432, '100 nF'],
+      ['LabeledNodeElm', 448, 368, 448, 352, 'thr'],
+      ['GroundElm', 448, 432, 448, 448],
+      ['CapacitorElm', 560, 368, 560, 432, '10 nF'],
+      ['LabeledNodeElm', 560, 368, 560, 352, 'ctl'],
+      ['GroundElm', 560, 432, 560, 448],
+      ['ResistorElm', 688, 368, 688, 432, '10 kΩ'],
+      ['LabeledNodeElm', 688, 368, 688, 352, 'out'],
+      ['GroundElm', 688, 432, 688, 448],
+    ],
+  },
 };
 
 export const SAMPLE_MENU = [
   { folder: 'Basics', keys: ['rc', 'divider', 'led'] },
   { folder: 'Diodes', keys: ['rectifier'] },
-  { folder: 'Digital', keys: ['dff'] },
+  { folder: 'Digital', keys: ['nand', 'dff', 'timer555'] },
   { folder: 'Op-Amps', keys: ['amp'] },
 ];

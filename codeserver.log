@@ -1,14 +1,14 @@
 Turning off precompile in incremental mode.
 Super Dev Mode starting up
-   workDir: /tmp/gwt-codeserver-2704786609456334138.tmp
+   workDir: /tmp/gwt-codeserver-2977365060873173626.tmp
    Loading inherited module 'com.lushprojects.circuitjs1.circuitjs1'
       [WARN] Line 13: Setting configuration property named 'jsinterop.checks' in module 'com.lushprojects.circuitjs1.circuitjs1' that has not been previously defined
    Loading Java files in com.lushprojects.circuitjs1.circuitjs1.
    Ignored 80 units with compilation errors in first pass.
 Compile with -strict or with -logLevel set to TRACE or DEBUG to see all errors.
-   Module setup completed in 27423 ms
+   Module setup completed in 10964 ms
 
-The code server is ready at http://127.0.0.1:9876/
+The code server is ready at http://127.0.1.1:9876/
 GET /recompile/circuitjs1
    Job com.lushprojects.circuitjs1.circuitjs1_1_0
       starting job: com.lushprojects.circuitjs1.circuitjs1_1_0
@@ -22,24 +22,18 @@ Compile with -strict or with -logLevel set to TRACE or DEBUG to see all errors.
                   [WARN] Detected warnings related to 'com.google.gwt.editor.client.SimpleBeanEditorDriver'.   Are validation-api-<version>.jar and validation-api-<version>-sources.jar on the classpath?
                   Specify -logLevel DEBUG to see all errors.
                   [WARN] Unknown type 'com.google.gwt.editor.client.SimpleBeanEditorDriver' specified in deferred binding rule
-         Unification traversed 28584 fields and methods and 2370 types. 2336 are considered part of the current module and 2336 had all of their fields and methods traversed.
+         Unification traversed 28590 fields and methods and 2371 types. 2337 are considered part of the current module and 2337 had all of their fields and methods traversed.
          Warnings in com/google/gwt/emul/java/util/Arrays.java
             [WARN] Line 1782: [unusable-by-js] Type of parameter 'd1' in 'int Arrays.1methodref$compare$Type.compare(long, long)' is not usable by but exposed to JavaScript.
             [WARN] Line 1782: [unusable-by-js] Type of parameter 'd2' in 'int Arrays.1methodref$compare$Type.compare(long, long)' is not usable by but exposed to JavaScript.
          [WARN] Suppress "[unusable-by-js]" warnings by adding a `@SuppressWarnings("unusable-by-js")` annotation to the corresponding member.
          Compiling 1 permutation
             Compiling permutation 0...
-            Linking per-type JS with 2315 new/changed types.
+            Linking per-type JS with 2316 new/changed types.
             Source Maps Enabled
          Compile of permutations succeeded
-         Compilation succeeded -- 10.193s
-      Linking into /tmp/gwt-codeserver-2704786609456334138.tmp/com.lushprojects.circuitjs1.circuitjs1/compile-2/war/circuitjs1; Writing extras to /tmp/gwt-codeserver-2704786609456334138.tmp/com.lushprojects.circuitjs1.circuitjs1/compile-2/extras/circuitjs1
+         Compilation succeeded -- 6.772s
+      Linking into /tmp/gwt-codeserver-2977365060873173626.tmp/com.lushprojects.circuitjs1.circuitjs1/compile-2/war/circuitjs1; Writing extras to /tmp/gwt-codeserver-2977365060873173626.tmp/com.lushprojects.circuitjs1.circuitjs1/compile-2/extras/circuitjs1
          Link succeeded
-         Linking succeeded -- 0.680s
-      11.022s total -- Compile completed
-GET /recompile/circuitjs1
-   Job com.lushprojects.circuitjs1.circuitjs1_1_1
-      starting job: com.lushprojects.circuitjs1.circuitjs1_1_1
-      binding: user.agent=gecko1_8
-      skipped compile because no input files have changed
-      0.046s total -- Compile completed
+         Linking succeeded -- 0.445s
+      7.408s total -- Compile completed

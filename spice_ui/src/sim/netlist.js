@@ -9,6 +9,7 @@ import { getDef } from '../canvas/parts.js';
 import { parseValue, parseSourceText, num } from './units.js';
 import { buildCommand, validateParams } from './analysis.js';
 import { PART_PARAMS, GATE_TYPES, SEQ_TYPES, opampParam } from './params.js';
+import { checkDirectives, declaredParams } from './directives.js';
 
 const ANNOTATION = new Set(['TextElm', 'BoxElm', 'LineElm']);
 
@@ -37,6 +38,8 @@ export function analyzeNodes(elements, terminalsOf) {
   };
 
   const keys = new Map();
+  const labelProblems = [];
+  const labelOf = new Map(); // union key -> label name
   let hasGround = false;
   for (const el of elements) {
     const ks = terminalsOf(el).map(keyOf);
@@ -44,16 +47,33 @@ export function analyzeNodes(elements, terminalsOf) {
     ks.forEach(find);
     if (el.type === 'WireElm') union(ks[0], ks[1]);
     if (el.type === 'GroundElm') { hasGround = true; union(ks[0], 'GND'); }
+    if (el.type === 'LabeledNodeElm' || el.type === 'PortElm') {
+      // Same name = same net, as in SPICE (names are case-insensitive). 0 and gnd mean ground.
+      const nm = String(el.value ?? '').trim().toLowerCase();
+      if (!nm) labelProblems.push('Labeled Node: the label has no name (double-click it to type one).');
+      else if (!/^[a-z_][\w.]*$|^0$/.test(nm)) labelProblems.push(`Labeled Node: "${el.value}" is not a usable net name (letters, digits, _ and . only, not starting with a digit).`);
+      else if (/^(n\d+|d_.*|z_.*)$/.test(nm)) labelProblems.push(`Labeled Node: "${nm}" is reserved for automatic node names; choose another name.`);
+      else if (nm === '0' || nm === 'gnd') { hasGround = true; union(ks[0], 'GND'); }
+      else { union(ks[0], `L:${nm}`); labelOf.set(`L:${nm}`, nm); }
+    }
   }
 
   const names = new Map();
   let n = 0;
   const gndRoot = hasGround ? find('GND') : null;
+  // each net may carry at most one label name; a wire joining two different names is reported
+  const rootLabel = new Map();
+  for (const [k, nm] of labelOf) {
+    const r = find(k);
+    if (r === gndRoot) { labelProblems.push(`Labeled Node: "${nm}" is joined to ground.`); continue; }
+    if (rootLabel.has(r) && rootLabel.get(r) !== nm) labelProblems.push(`Labeled Node: "${rootLabel.get(r)}" and "${nm}" are on the same net; give it one name.`);
+    else rootLabel.set(r, nm);
+  }
   for (const el of elements) {
     for (const k of keys.get(el.id)) {
       const r = find(k);
       if (names.has(r)) continue;
-      names.set(r, r === gndRoot ? '0' : `n${++n}`);
+      names.set(r, r === gndRoot ? '0' : rootLabel.get(r) ?? `n${++n}`);
     }
   }
 
@@ -62,8 +82,30 @@ export function analyzeNodes(elements, terminalsOf) {
     keysOf: (el) => keys.get(el.id),
     nodeOfTerminal: (el, i) => names.get(find(keys.get(el.id)[i])),
     nodeNames: [...names.values()],
+    labelProblems: [...new Set(labelProblems)],
   };
 }
+
+// Built-in 555 timer (the "555 Timer" part). Same behavioural model as the spice_tier1 generator (divider, two comparators,
+// a set/reset latch held as the voltage on a capacitor, a discharge switch, an output stage); names are suffixed _bi so
+// they never clash with a NE555 pulled in from the model library. Pins in order: gnd trig out reset ctrl thr dis vcc.
+const NE555_BUILTIN = [
+  '.model s555_bi sw(vt=0.5 vh=0.1 ron=10 roff=1e12)',
+  '.subckt NE555_BI gnd trig out reset ctrl thr dis vcc',
+  'R1 vcc ctrl 5k',
+  'R2 ctrl nd 5k',
+  'R3 nd gnd 5k',
+  'Bset set gnd V=0.5*(1+tanh(60*(V(nd,gnd)-V(trig,gnd))))',
+  'Brst rst gnd V=max(0.5*(1+tanh(60*(V(thr,gnd)-V(ctrl,gnd)))),0.5*(1-tanh(60*(V(reset,gnd)-0.7))))',
+  'Cq q gnd 1n',
+  'Rq q gnd 1e11',
+  'Bq gnd q I=0.1*(V(set,gnd)*(V(vcc,gnd)-V(q,gnd))-V(rst,gnd)*V(q,gnd))+0.02*(0.5*V(vcc,gnd)*(1+tanh(20*(V(q,gnd)-0.5*V(vcc,gnd))))-V(q,gnd))',
+  'Bout oi gnd V=V(vcc,gnd)*(0.5+0.5*tanh(20*(V(q,gnd)-0.5*V(vcc,gnd))))',
+  'Rout oi out 10',
+  'Bqn qn gnd V=1-V(q,gnd)/V(vcc,gnd)',
+  'Sdis dis gnd qn gnd s555_bi',
+  '.ends NE555_BI',
+].join('\n');
 
 /**
  * Build the deck.
@@ -72,11 +114,12 @@ export function analyzeNodes(elements, terminalsOf) {
  *   libs: model-library file names the deck needs (the server adds the .include lines)
  * `library` = the model list from the server: [{ kind, name, type, file }]
  */
-export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', analysis, library = [] }) {
+export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', analysis, library = [], pack = null }) {
   const errors = [];
   const warnings = [];
   const cards = [];
   const modelCards = new Map(); // model name -> .model card
+  const subcktDefs = new Map(); // built-in .subckt definitions, written before the circuit (same order as the spice_tier generators)
   const cardNames = new Map(); // 'TYPE|params' -> model name (identical parameter sets share one card)
   const refs = new Map();
   const sources = [];
@@ -85,11 +128,12 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
   const unsupported = new Map();
   const libs = new Set(); // library files the circuit needs
 
-  const parts = elements.filter((e) => e.type !== 'WireElm' && e.type !== 'GroundElm' && !ANNOTATION.has(e.type));
+  const parts = elements.filter((e) => e.type !== 'WireElm' && e.type !== 'GroundElm' && e.type !== 'LabeledNodeElm' && e.type !== 'PortElm' && !ANNOTATION.has(e.type));
   if (!elements.length) errors.push('The circuit is empty.');
 
   const nodes = analyzeNodes(elements, terminalsOf);
-  if (elements.length && !nodes.hasGround) {
+  errors.push(...nodes.labelProblems);
+  if (elements.length && !nodes.hasGround && !pack) {
     errors.push('There is no ground. Add one with Draw > Inputs and Sources > Add Ground.');
   }
 
@@ -124,6 +168,18 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
     return entry.name;
   };
 
+  // "{wval}" or "{wval*2}" (as in LTspice) passed on to ngspice; null if it is not a safe expression
+  // A bare name (W = wval) must be declared with .param in a SPICE Directive.
+  const declared = new Set();
+  for (const e of elements) if (e.type === 'DirectiveElm') declaredParams(e.value ?? '').forEach((p) => declared.add(p));
+  const paramRef = (raw) => {
+    const s = String(raw).trim();
+    const m = /^\{([\w+\-*\/().\s]+)\}$/.exec(s);
+    if (m) return `{${m[1].trim()}}`;
+    if (/^[A-Za-z_]\w*$/.test(s) && declared.has(s.toLowerCase())) return `{${s}}`;
+    return null;
+  };
+
   // ---- generic models: only parameters the user set are written; the rest is SPICE's default ----
   const specifiedParams = (el, label) => {
     const model = [];
@@ -132,10 +188,25 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
       const raw = el.params?.[fld.key];
       if (raw === undefined || String(raw).trim() === '') continue;
       const v = parseValue(raw, '');
-      if (!Number.isFinite(v)) { errors.push(`${label}: ${fld.key} is not a number ("${raw}").`); return null; }
+      if (!Number.isFinite(v)) {
+        // a name or {expression} defined with .param in a SPICE Directive, as in LTspice: W = wval
+        const ref = paramRef(raw);
+        if (!ref) {
+          const bare = /^[A-Za-z_]\w*$/.test(String(raw).trim());
+          errors.push(`${label}: ${fld.key} is not a number ("${raw}")${bare ? `. If "${raw}" is a parameter, define it in a SPICE Directive (.param ${raw}=...)` : ''}`);
+          return null;
+        }
+        (fld.inst ? inst : model).push([fld.key, ref]);
+        continue;
+      }
       (fld.inst ? inst : model).push([fld.key, num(v)]);
     }
     return { model, inst };
+  };
+  /** Instance parameters of a part as ' W=.. L=..' (empty string if none), or null after pushing an error. */
+  const instText = (el, label) => {
+    const p = specifiedParams(el, label);
+    return p ? (p.inst.length ? ` ${p.inst.map(([k, v]) => `${k}=${v}`).join(' ')}` : '') : null;
   };
   /** -> { name, inst: 'W=.. L=..' } or undefined after pushing an error. */
   const genericModel = (el, label, type, baseName, base = {}) => {
@@ -164,7 +235,11 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
     return v;
   };
 
+  const directiveLines = []; // lines from SPICE Directive parts
+  const directiveAnalysis = []; // .op/.tran/.ac/.dc lines typed in a directive (they replace Analysis Setup)
+  const meters = []; // voltmeters, ammeters, ohmmeters: how to read them from the result
   const gates = []; // logic gates and flip-flops, wired up with bridges after the loop
+  let timers = 0; // built-in 555 timers placed (they bring their own model and an initial latch state)
   const openNets = new Set(); // nets of unused optional pins (SET, RST, unused Q-bar): no warning for those
   const gateModels = new Map(); // 'd_and|delay' -> model name
   for (const el of parts) {
@@ -220,6 +295,28 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
         sources.push(r);
         // SIN for transient; AC 1 = unit stimulus, so an AC sweep reads directly as gain.
         cards.push(`${r} ${t[0]} ${neg} SIN(${num(offset)} ${num(amp)} ${num(freq ?? 40)}${phase ? ` 0 0 ${num(phase)}` : ''}) AC 1`);
+        break;
+      }
+      case 'DirectiveElm': {
+        const { lines, problems, analysis: found } = checkDirectives(text);
+        problems.forEach((p) => errors.push(`SPICE Directive: ${p}`));
+        directiveLines.push(...lines);
+        directiveAnalysis.push(...found);
+        break;
+      }
+      case 'LogicInputElm': {
+        const vh = parseValue(el.params?.vhigh?.trim() ? el.params.vhigh : '5', 'V');
+        if (!(vh > 0)) { bad('logic high level must be a positive number', el.params?.vhigh); break; }
+        use(t[0]);
+        const r = ref(el, 'V');
+        sources.push(r);
+        cards.push(`${r} ${t[0]} 0 DC ${String(el.params?.high) === 'true' ? num(vh) : '0'}`);
+        break;
+      }
+      case 'LogicOutputElm': { // a lamp: reads its net, adds nothing to the circuit
+        const vh = parseValue(el.params?.vhigh?.trim() ? el.params.vhigh : '5', 'V');
+        if (!(vh > 0)) { bad('logic high level must be a positive number', el.params?.vhigh); break; }
+        use(t[0]);
         break;
       }
       case 'ClockElm': {
@@ -296,6 +393,63 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
         break;
       }
 
+      // A .subckt from the model library: pins come from its definition, in that order.
+      case 'SubcktElm': {
+        const entry = el.model ? library.find((m) => m.kind === 'subckt' && m.name === el.model) : null;
+        if (!el.model) { bad('no subcircuit chosen (double-click the block to pick one from the library)'); break; }
+        if (!entry) { bad(`subcircuit "${el.model}" was not found in the model library (is the server running, and is the file still in the models folder?)`); break; }
+        if (!/^[\w.+\-#$%@!]+$/.test(entry.name)) { bad(`subcircuit name "${entry.name}" has characters this app does not pass to SPICE`); break; }
+        if (t.length !== entry.pins.length) { bad(`the block has ${t.length} pins but ${entry.name} now has ${entry.pins.length}; double-click the block and pick it again`); break; }
+        const given = [];
+        let okp = true;
+        for (const pd of entry.params ?? []) {
+          const raw = el.params?.[pd.name];
+          if (raw === undefined || String(raw).trim() === '') continue;
+          const v = parseValue(raw, '');
+          if (!Number.isFinite(v)) { bad(`parameter ${pd.name} is not a number`, raw); okp = false; break; }
+          given.push(`${pd.name}=${num(v)}`);
+        }
+        if (!okp) break;
+        use(...t);
+        libs.add(entry.file);
+        cards.push(`${ref(el, 'X')} ${t.join(' ')} ${entry.name}${given.length ? ` ${given.join(' ')}` : ''}`);
+        break;
+      }
+
+      // Built-in 555 timer: one X instance of the NE555_BI model above. The latch starts reset (.nodeset) so a
+      // transient run does not begin in an undefined state; the instance's internal node is x<n>.q.
+      case 'TimerElm': {
+        use(...t);
+        timers++;
+        const r = ref(el, 'X');
+        subcktDefs.set('NE555_BI', NE555_BUILTIN);
+        modelCards.set(`nodeset_${r}`, `.nodeset V(${r.toLowerCase()}.q)=0`);
+        cards.push(`${r} ${t.join(' ')} NE555_BI`);
+        break;
+      }
+
+      // Meters. The voltmeter adds nothing to the circuit (its trace is computed afterwards from the node voltages);
+      // the ammeter is a 0 V source in series; the ohmmeter pushes a 1 mA test current and reads the voltage.
+      case 'ProbeElm': {
+        use(t[0], t[1]); // counts as a connection for the loose-pin warning, adds no SPICE element
+        meters.push({ id: el.id, kind: 'probe', name: `P${meters.filter((m) => m.kind === 'probe').length + 1}`, nodes: [t[0], t[1]] });
+        break;
+      }
+      case 'AmmeterElm': {
+        const k = meters.filter((m) => m.kind === 'ammeter').length + 1;
+        use(t[0], t[1]);
+        cards.push(`vam${k} ${t[0]} ${t[1]} DC 0`);
+        meters.push({ id: el.id, kind: 'ammeter', name: `A${k}`, source: `vam${k}`, nodes: [t[0], t[1]] });
+        break;
+      }
+      case 'OhmMeterElm': {
+        const k = meters.filter((m) => m.kind === 'ohm').length + 1;
+        use(t[0], t[1]);
+        cards.push(`iohm${k} ${t[1]} ${t[0]} DC 1m`);
+        meters.push({ id: el.id, kind: 'ohm', name: `R${k}`, nodes: [t[0], t[1]], amps: 1e-3 });
+        break;
+      }
+
       case 'CurrentElm': {
         const v = parseValue(text, 'A');
         if (!Number.isFinite(v)) { bad('current is not a number', text); break; }
@@ -314,8 +468,10 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
           if (!g) break;
           name = g.name;
         }
+        const ipd = instText(el, def.label);
+        if (ipd === null) break;
         use(t[0], t[1]);
-        cards.push(`${ref(el, 'D')} ${t[0]} ${t[1]} ${name}`);
+        cards.push(`${ref(el, 'D')} ${t[0]} ${t[1]} ${name}${ipd}`);
         break;
       }
       case 'ZenerElm': {
@@ -328,8 +484,10 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
           if (!g) break;
           name = g.name;
         }
+        const ipz = instText(el, def.label);
+        if (ipz === null) break;
         use(t[0], t[1]);
-        cards.push(`${ref(el, 'D')} ${t[0]} ${t[1]} ${name}`);
+        cards.push(`${ref(el, 'D')} ${t[0]} ${t[1]} ${name}${ipz}`);
         break;
       }
 
@@ -344,8 +502,10 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
           if (!g) break;
           name = g.name;
         }
+        const ipq = instText(el, def.label);
+        if (ipq === null) break;
         use(t[0], t[1], t[2]);
-        cards.push(`${ref(el, 'Q')} ${t[1]} ${t[0]} ${t[2]} ${name}`);
+        cards.push(`${ref(el, 'Q')} ${t[1]} ${t[0]} ${t[2]} ${name}${ipq}`);
         break;
       }
       case 'NMosfetElm':
@@ -359,6 +519,11 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
           if (!g) break;
           name = g.name;
           inst = g.inst ? ` ${g.inst}` : '';
+        } else {
+          // a library model keeps its own model parameters, but W and L belong to the instance and still apply
+          const p = specifiedParams(el, def.label);
+          if (!p) break;
+          inst = p.inst.length ? ` ${p.inst.map(([k, v]) => `${k}=${v}`).join(' ')}` : '';
         }
         use(t[0], t[1], t[2]);
         cards.push(`${ref(el, 'M')} ${t[1]} ${t[0]} ${t[2]} ${t[2]} ${name}${inst}`);
@@ -475,13 +640,21 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
   for (const [label, n] of unsupported) {
     errors.push(`${label}${n > 1 ? ` (${n}x)` : ''} is not supported by the SPICE export yet. Delete it or replace it with a supported part.`);
   }
+  // A part with an error is skipped, so its pins are not counted; reporting "only one connection" for its
+  // neighbours then only adds noise. Show the connection warnings once the errors are fixed.
   for (const [node, n] of pins) {
-    if (n === 1 && !openNets.has(node)) warnings.push(`Node ${node} has only one connection (a loose wire or an unconnected pin).`);
+    if (errors.length === 0 && n === 1 && !openNets.has(node)) warnings.push(`Node ${node} has only one connection (a loose wire or an unconnected pin).`);
   }
   if (parts.length && !cards.some((c) => /^[VI]/.test(c))) warnings.push('The circuit has no voltage or current source.');
 
   let command = '';
-  if (analysis) {
+  let analysisType = analysis?.type ?? null;
+  if (directiveAnalysis.length > 1) {
+    errors.push(`SPICE Directive: only one analysis command is allowed (found ${directiveAnalysis.map((a) => `.${a.type}`).join(' and ')}).`);
+  } else if (directiveAnalysis.length === 1) {
+    command = directiveAnalysis[0].text;
+    analysisType = directiveAnalysis[0].type;
+  } else if (analysis) {
     const problems = validateParams(analysis.type, analysis.params);
     problems.forEach((p) => errors.push(`Analysis: ${p}`));
     if (!problems.length) {
@@ -496,6 +669,29 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
   const safeTitle = String(title).replace(/[\r\n]+/g, ' ').trim() || 'circuit';
   const libFiles = [...libs];
   const libNote = libFiles.map((f) => `* library file (added by the server when it runs): ${f}`);
-  const text = [safeTitle, ...libNote, ...cards, ...modelCards.values(), command, '.end', ''].join('\n');
-  return { ok, text, errors, warnings, refs, sources, libs: libFiles };
+  if (pack) {
+    // Wrap the circuit as a .subckt definition; its pins are the Port parts, top to bottom then left to right.
+    if (!/^[A-Za-z][\w]{0,31}$/.test(String(pack.name))) errors.push('Subcircuit name: use letters, digits and _ only, starting with a letter (32 characters at most).');
+    const ports = [];
+    const portEls = elements.filter((e) => e.type === 'PortElm').map((e) => ({ e, p: terminalsOf(e)[0] }))
+      .sort((a, b) => a.p.y - b.p.y || a.p.x - b.p.x);
+    for (const { e } of portEls) {
+      const nm = nodes.nodeOfTerminal(e, 0);
+      if (nm === '0') errors.push('A Subcircuit Port cannot be named 0 or gnd; ground is shared with the outside circuit.');
+      else if (!ports.includes(nm)) ports.push(nm);
+    }
+    if (!ports.length) errors.push('Add at least one Subcircuit Port (Draw > Outputs and Labels) to mark the pins of the block.');
+    if (elements.some((e) => e.type === 'SubcktElm')) errors.push('Packing a circuit that contains Subcircuit blocks is not supported yet.');
+    if (gates.length) errors.push('Packing circuits with digital parts (gates, flip-flops) is not supported yet.');
+    if (timers) errors.push('Packing circuits that contain a 555 timer is not supported yet.');
+    if (libs.size) errors.push('Packing circuits that use library models is not supported yet (the block would need those files).');
+    if (directiveLines.length) errors.push('Remove SPICE Directive parts before packing; directives are not allowed inside a subcircuit.');
+    const bodyText = [`* ${String(title).replace(/[\r\n]+/g, ' ').trim() || 'circuit'} - packed by circuit-ui`, `.subckt ${pack.name} ${ports.join(' ')}`, ...cards, ...modelCards.values(), `.ends ${pack.name}`, ''].join('\n');
+    return { ok: errors.length === 0, text: bodyText, errors, warnings, refs, sources, libs: [], ports };
+  }
+  const text = [safeTitle, ...libNote, ...subcktDefs.values(), ...cards, ...modelCards.values(), ...directiveLines, command, '.end', ''].join('\n');
+  if (meters.some((m) => m.kind === 'ohm') && elements.some((e) => ['DCVoltageElm', 'ACVoltageElm', 'RailElm', 'ACRailElm', 'CurrentElm', 'ClockElm', 'LogicInputElm'].includes(e.type))) {
+    warnings.push('Ohmmeter: the circuit still has sources switched on, so the reading includes their effect. Remove or short them to measure resistance.');
+  }
+  return { ok, text, errors, warnings, refs, sources, libs: libFiles, meters, analysisType };
 }
