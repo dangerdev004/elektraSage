@@ -16,8 +16,6 @@ const DIODE = [
   f('RS', 'Series resistance (RS)', 'Ω'),
   f('CJO', 'Zero-bias capacitance (CJO)', 'F'),
   f('TT', 'Transit time (TT)', 's'),
-  f('AREA', 'Area factor (AREA)', '', { inst: true }),
-  f('M', 'Multiplier (M)', '', { inst: true }),
 ];
 const BJT = [
   f('BF', 'Forward beta (BF)', ''),
@@ -28,8 +26,6 @@ const BJT = [
   f('CJE', 'B-E capacitance (CJE)', 'F'),
   f('CJC', 'B-C capacitance (CJC)', 'F'),
   f('TF', 'Forward transit time (TF)', 's'),
-  f('AREA', 'Area factor (AREA)', '', { inst: true }),
-  f('M', 'Multiplier (M)', '', { inst: true }),
 ];
 const MOS = [
   f('VTO', 'Threshold voltage (VTO)', 'V'),
@@ -37,11 +33,6 @@ const MOS = [
   f('LAMBDA', 'Channel-length modulation (LAMBDA)', '1/V'),
   f('W', 'Channel width (W)', 'm', { inst: true }),
   f('L', 'Channel length (L)', 'm', { inst: true }),
-  f('AD', 'Drain area (AD)', 'm²', { inst: true }),
-  f('AS', 'Source area (AS)', 'm²', { inst: true }),
-  f('PD', 'Drain perimeter (PD)', 'm', { inst: true }),
-  f('PS', 'Source perimeter (PS)', 'm', { inst: true }),
-  f('M', 'Number of parallel devices (M)', '', { inst: true }),
 ];
 
 // ---- op amps (explicit defaults) -----------------------------------------------------------
@@ -128,16 +119,6 @@ const BASIC = {
     initial: (el) => { const t = parseSourceText(el.value); return { amp: Number.isFinite(t.amp) ? formatSI(t.amp) : '5', freq: t.freq !== undefined ? formatSI(t.freq) : '1k', duty: '50' }; },
     compose: sourceLabel,
     note: 'Square wave from 0 V to the high level.',
-  },
-  LogicInputElm: {
-    title: 'Logic Input',
-    fields: [f('high', 'Output HIGH', '', { kind: 'check' }), f('vhigh', 'Logic high level (V)', 'V', { def: '5' })],
-    note: 'Click the part on the canvas to toggle 0 / 1. Drives its net with 0 V or the logic high level (empty = 5 V).',
-  },
-  LogicOutputElm: {
-    title: 'Logic Output',
-    fields: [f('vhigh', 'Logic high level (V)', 'V', { def: '5' })],
-    note: 'Lit and shown as 1 when the net is above half the logic high level in the last result; "?" when there is no current result.',
   },
   SwitchElm: { title: 'Switch', fields: [f('open', 'Open', '', { kind: 'check' })], note: 'Closed = 1 mΩ, open = 1 GΩ. Click the switch on the canvas to toggle it.' },
   PushSwitchElm: { title: 'Push Switch', fields: [f('open', 'Open', '', { kind: 'check' })], note: 'No momentary action in a batch run: this is a switch with a fixed state. Click it to toggle.' },

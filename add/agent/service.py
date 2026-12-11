@@ -12,10 +12,6 @@ import warnings
 import contextvars
 import copy
 import datetime
-import importlib
-import shutil
-import subprocess
-import tempfile
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -24,13 +20,6 @@ from ollama import Client, ChatResponse
 from agent.circuits import CIRCUIT_TOOLS
 from agent.cascade.tool import (INTERNAL, cascade, digital_cascade, parallel_difference, parallel_sum,
                                 render_number, render_single)
-
-try:
-    spice_circuits = importlib.import_module("agent.spice_circuits")   # your SPICE functions; see SPICE_TOOLS below
-except ModuleNotFoundError as e:                # only "the file is not there yet" is tolerated
-    if e.name != "agent.spice_circuits":
-        raise
-    spice_circuits = None
 
 load_dotenv()
 
@@ -77,27 +66,6 @@ def build_without_buffers() -> str:
 
 available_functions = {fn.__name__: fn for fn in [*CIRCUIT_TOOLS, cascade, digital_cascade, parallel_sum,
                                                    parallel_difference, apply_fix, build_without_buffers]}
-
-# ---------------------------------------------------------------------------------------------------------
-# Targets. Each one is a separate mode: its own tools, its own system prompt, its own sessions (app.py keeps the
-# transcripts apart). "circuitjs" is the original behaviour and is untouched. "spice" exists only when
-# agent/spice_circuits.py defines SPICE_TOOLS, a list of functions that return a SPICE netlist (str) or
-# (netlist, note) just like CIRCUIT_TOOLS does. The model in one mode is only ever offered that mode's tools.
-# ---------------------------------------------------------------------------------------------------------
-if spice_circuits is not None and not hasattr(spice_circuits, "SPICE_TOOLS"):
-    raise RuntimeError("agent/spice_circuits.py must define SPICE_TOOLS (a list of functions), like CIRCUIT_TOOLS")
-_spice_functions = {fn.__name__: fn for fn in getattr(spice_circuits, "SPICE_TOOLS", [])}
-_FUNCTIONS = {"circuitjs": available_functions, "spice": _spice_functions}
-TARGETS = ("circuitjs",) + (("spice",) if _spice_functions else ())
-_TARGET: contextvars.ContextVar = contextvars.ContextVar("current_target", default="circuitjs")
-
-
-def tools_for(target: str) -> list[str]:
-    return list(_FUNCTIONS[target])
-
-
-def _functions() -> dict:
-    return _FUNCTIONS[_TARGET.get()]
 
 SYSTEM_PROMPT = """You are a circuit-parameter extraction assistant.
 
@@ -163,93 +131,15 @@ Rules:
 """
 
 
-SPICE_SYSTEM_PROMPT = """You are a circuit-parameter extraction assistant for a SPICE simulator.
-
-Your job is ONLY to figure out which circuit the user wants and extract the
-parameters needed to generate it, then call the matching tool. The tool returns
-a SPICE netlist that the user's simulator runs.
-
-Rules:
-- You can only generate circuits you have a tool for. If the user asks for
-  something you don't have a tool for, tell them plainly that it isn't
-  supported yet - do not guess or improvise a substitute.
-- If the user's request is missing required parameters (e.g. "make me a
-  lowpass filter" with no cutoff frequency), ask them for exactly the
-  missing values. Do not call a tool with guessed or placeholder numbers.
-- Once you have every required parameter, call the tool. Don't ask for
-  confirmation first if you already have everything you need.
-- Only ever ask the user for parameters that have no default value (the tool
-  descriptions mark them REQUIRED). Never ask about optional parameters - leave
-  them out so their defaults apply.
-- Call the tool for EVERY circuit request, even if the same circuit was built
-  earlier in this conversation. Never answer by pointing to an earlier circuit:
-  the user needs a fresh netlist with this reply.
-- Never write SPICE text, component values or directives yourself, and never
-  pass directives (lines starting with a dot) or file names as parameters.
-- After a tool succeeds, briefly confirm what was generated. You will NOT see
-  the netlist - only a short status message - so don't try to describe or
-  repeat its contents.
-"""
-
-_PROMPTS = {"circuitjs": SYSTEM_PROMPT, "spice": SPICE_SYSTEM_PROMPT}
+def new_conversation() -> list:
+    return Conversation([{"role": "system", "content": SYSTEM_PROMPT}])
 
 
-def new_conversation(target: str = "circuitjs") -> list:
-    conv = Conversation([{"role": "system", "content": _PROMPTS[target]}])
-    conv.target = target
-    return conv
-
-
-def save_netlist(circuit_name: str, netlist: str, ext: str = ".txt") -> Path:
+def save_netlist(circuit_name: str, netlist: str) -> Path:
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    path = OUTPUT_DIR / f"{circuit_name}_{timestamp}{ext}"
+    path = OUTPUT_DIR / f"{circuit_name}_{timestamp}.txt"
     path.write_text(netlist)
     return path
-
-
-# Dry run of a generated SPICE netlist through ngspice, so a deck the simulator would reject is flagged to the user.
-# Skipped (returns None) when ngspice is not installed or SPICE_DRYRUN=0. It never runs a deck that contains
-# commands able to touch files or run programs; that is a skip with a note, not a failure.
-_UNSAFE = re.compile(r"^\s*\.(?:control|endc|include|inc|lib|csparam)\b|\b(?:shell|system|exec|write|wrdata|source)\b",
-                     re.I | re.M)
-_NG_ERR = re.compile(r"\b(?:error|fatal)\b|unknown (?:subckt|model|node)|no such|could not find|singular matrix|"
-                     r"timestep too small|doAnalyses", re.I)
-
-
-def ngspice_check(netlist: str, timeout: int = 20) -> str | None:
-    """None = fine or not checked; otherwise a short description of what ngspice complained about."""
-    if os.environ.get("SPICE_DRYRUN", "1") == "0":
-        return None
-    exe = shutil.which("ngspice")
-    if not exe:
-        return None
-    if _UNSAFE.search(netlist):
-        return "not dry-run (the netlist has file or script commands)"
-    with tempfile.TemporaryDirectory() as d:
-        deck = Path(d) / "deck.cir"
-        deck.write_text(netlist)
-        try:
-            r = subprocess.run([exe, "-b", str(deck)], capture_output=True, text=True, timeout=timeout,
-                               cwd=d, stdin=subprocess.DEVNULL)
-        except subprocess.TimeoutExpired:
-            return f"dry run timed out after {timeout} s"
-    bad = [ln.strip() for ln in (r.stdout + "\n" + r.stderr).splitlines() if _NG_ERR.search(ln)]
-    return "ngspice reported: " + "; ".join(bad[:3]) if bad else None
-
-
-def render_spice(name: str, arguments: dict, netlist: str, note, warns: list, problem: str | None) -> str:
-    """Reply for a SPICE circuit, written by code. Deliberately does not use render_single, which was written
-    for CircuitJS1 text."""
-    lines = [f"Generated `{name}` as a SPICE netlist ({netlist.count(chr(10)) + 1} lines)."]
-    if arguments:
-        lines += ["", "Parameters:"] + [f"- {k}: {v}" for k, v in arguments.items()]
-    if isinstance(note, str) and note:
-        lines += ["", note]
-    if warns:
-        lines += ["", "Notes:"] + [f"- {w}" for w in warns]
-    if problem:
-        lines += ["", f"Warning: {problem}"]
-    return "\n".join(lines)
 
 
 def execute_tool_call(name: str, arguments: dict, generated: list, canned: list | None = None) -> str:
@@ -258,13 +148,11 @@ def execute_tool_call(name: str, arguments: dict, generated: list, canned: list 
 
     On success a reply written by code (no model prose) is appended to `canned`
     when that list is supplied; run_turn uses it verbatim."""
-    fns = _functions()
-    spice = _TARGET.get() == "spice"
-    if name not in fns:
+    if name not in available_functions:
         return f"Error: no tool named '{name}' is available."
 
     conv = _CURRENT.get()
-    from_memory = name in ("apply_fix", "build_without_buffers") and not spice
+    from_memory = name in ("apply_fix", "build_without_buffers")
     if from_memory:
         pending = getattr(conv, "pending_fix" if name == "apply_fix" else "pending_alt", None)
         if not pending:
@@ -277,7 +165,7 @@ def execute_tool_call(name: str, arguments: dict, generated: list, canned: list 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             fn = INTERNAL.get(name) if from_memory else None     # remembered calls may use code-only switches
-            result = (fn or fns[name])(**arguments)
+            result = (fn or available_functions[name])(**arguments)
     except (ValueError, TypeError, KeyError) as e:
         return f"Error calling {name} with {arguments}: {e!r}" if isinstance(e, KeyError) else f"Error calling {name} with {arguments}: {e}"
     warns = [str(w.message) for w in caught]
@@ -297,9 +185,8 @@ def execute_tool_call(name: str, arguments: dict, generated: list, canned: list 
         conv.pending_fix = getattr(note, "fix_call", None)
         conv.pending_alt = getattr(note, "alt_call", None)
 
-    path = save_netlist(name, netlist, ".cir" if spice else ".txt")
+    path = save_netlist(name, netlist)
     line_count = netlist.count("\n") + 1
-    problem = ngspice_check(netlist) if spice else None
 
     generated.append(
         {
@@ -312,14 +199,9 @@ def execute_tool_call(name: str, arguments: dict, generated: list, canned: list 
     if canned is not None:
         # cascade supplies its own reply (with the computed chain analysis); every other
         # circuit gets the single-circuit reply.
-        if spice:
-            body = getattr(note, "reply", "") or render_spice(name, arguments, netlist, note, warns, problem)
-        else:
-            body = getattr(note, "reply", "") or render_single(name, arguments, netlist, note, warns)
+        body = getattr(note, "reply", "") or render_single(name, arguments, netlist, note, warns)
         canned.append(f"{body}\n\nSaved to `{path}`.")
     status = f"Generated '{name}' successfully. Saved to {path} ({line_count} lines)."
-    if problem:
-        status += f" Warning: {problem}"
     return status + ("\n" + note if note else "")
 
 
@@ -341,15 +223,12 @@ NO_CIRCUIT_WARNING = ("Note: no circuit was produced in this turn (no tool ran s
                       "Ignore any statement above that one was generated.")
 
 
-def run_turn(messages: list, target: str = "circuitjs") -> tuple[str, list[dict]]:
+def run_turn(messages: list) -> tuple[str, list[dict]]:
     """Resolve one user turn. Returns (assistant_text, generated_circuits)."""
-    if target not in TARGETS:
-        raise ValueError(f"Unknown target '{target}'. Available: {', '.join(TARGETS)}")
-    token, ttoken = _CURRENT.set(messages), _TARGET.set(target)
+    token = _CURRENT.set(messages)
     try:
         return _run_turn(messages)
     finally:
-        _TARGET.reset(ttoken)
         _CURRENT.reset(token)
 
 
@@ -365,7 +244,7 @@ def _run_turn(messages: list) -> tuple[str, list[dict]]:
         response: ChatResponse = client.chat(
             model=MODEL,
             messages=messages,
-            tools=list(_functions().values()),
+            tools=list(available_functions.values()),
             think=True,
         )
         if nudge is not None:                  # keep the nudge out of the history
