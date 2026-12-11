@@ -144,8 +144,8 @@ export class Editor {
 
   loadElements(list) {
     this.rev++;
-    this.els = list.map(([type, x1, y1, x2, y2, value, params]) => {
-      const el = this.newElement(type, x1, y1, x2, y2, value);
+    this.els = list.map(([type, x1, y1, x2, y2, value, params, mirror]) => {
+      const el = this.newElement(type, x1, y1, x2, y2, value, !!mirror); // optional 8th entry: mirrored part
       if (params) el.params = { ...params }; // optional 7th entry, e.g. { open: 'true' } for a switch
       return el;
     });
