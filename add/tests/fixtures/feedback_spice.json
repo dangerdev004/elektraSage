@@ -1,0 +1,36 @@
+{
+ "generated": {
+  "rc_lowpass": "* RC low-pass filter, fc = 1000 Hz (R = 1000, C = 1.591549431e-07)\nVin in 0 DC 0 AC 1 SIN(0 1 1000)\nR1 in out 1000\nC1 out 0 1.591549431e-07\n.ac dec 20 10 100000\n.end\n",
+  "inverting_amplifier": "* Inverting amplifier, gain = -3 (Rin = 1000, Rf = 3000)\n.subckt opamp inp inn out params: gain=100000 vmax=15\nBout out 0 V={vmax}*tanh({gain}*(V(inp)-V(inn))/{vmax})\nRd inp inn 1e12\n.ends opamp\nVin in 0 DC 0 AC 1 SIN(0 1 1000)\nRin in n1 1000\nRf n1 out 3000\nXU1 0 n1 out opamp\n.tran 5e-06 0.004\n.end\n",
+  "butterworth_lowpass_2nd": "* 2nd-order MFB low-pass, fc = 1000 Hz, Q = 0.7071, gain -1 (R1 = 11253.95395, R2 = 5626.976976, R3 = 11253.95395, C1 = 4e-08, C2 = 1e-08)\n.subckt opamp inp inn out params: gain=100000 vmax=15\nBout out 0 V={vmax}*({gain}*(V(inp)-V(inn))/{vmax})/sqrt(1+({gain}*(V(inp)-V(inn))/{vmax})**2)\nRd inp inn 1e12\n.ends opamp\nVin in 0 DC 0 AC 1 SIN(0 1 1000) AC 1\nR1 in a 11253.95395\nC1 a 0 4e-08\nR3 a out 11253.95395\nR2 a b 5626.976976\nC2 b out 1e-08\nXU1 0 b out opamp\n.ac dec 40 10 100000\n.end\n"
+ },
+ "canvas_rc": "rc_lowpass\nV1 in 0 SIN(0 1 1000) AC 1\nR1 in out 1000\nC1 out 0 1.59155e-7\n.ac dec 20 10 100000\n.end\n",
+ "amp": {
+  "base": "x\nV1 in 0 SIN(0 1 1000) AC 1\nR1 in n1 1000\nB1 out 0 V=0+15*tanh(100000*(v(0)-v(n1))/15)\nR2 n1 out 3000\n.tran 5e-06 0.004\n.end\n",
+  "base_refs": {
+   "1": "V1",
+   "6": "R1",
+   "9": "B1",
+   "11": "R2"
+  },
+  "delete": {
+   "text": "x\nV1 in 0 SIN(0 1 1000) AC 1\nB1 out 0 V=0+15*tanh(100000*(v(0)-v(n1))/15)\nR1 n1 out 3000\n.tran 5e-06 0.004\n.end\n",
+   "refs": {
+    "1": "V1",
+    "9": "B1",
+    "11": "R1"
+   },
+   "expect": "one resistor removed"
+  },
+  "value": {
+   "text": "x\nV1 in 0 SIN(0 1 1000) AC 1\nR1 in n1 4700\nB1 out 0 V=0+15*tanh(100000*(v(0)-v(n1))/15)\nR2 n1 out 3000\n.tran 5e-06 0.004\n.end\n",
+   "refs": {
+    "1": "V1",
+    "6": "R1",
+    "9": "B1",
+    "11": "R2"
+   },
+   "expect": "one resistor value change"
+  }
+ }
+}

@@ -57,6 +57,7 @@ public class AIChatbotDialog extends Dialog {
     Button sendButton;
     Button clearButton;
     Button importButton;
+    Button explainButton;
     CirSim sim;
     String lastCircuitText = null;
     
@@ -166,7 +167,15 @@ public class AIChatbotDialog extends Dialog {
         inputPanel.add(inputBox);
         inputPanel.add(sendButton);
         inputPanel.add(clearButton);
+        explainButton = new Button(Locale.LS("Explain my changes"));
+        explainButton.addClickHandler(new ClickHandler() {
+            public void onClick(ClickEvent event) {
+                explainChanges();
+            }
+        });
+        
         inputPanel.add(importButton);
+        inputPanel.add(explainButton);
         mainPanel.add(inputPanel);
         
         // Close button
@@ -317,10 +326,103 @@ public class AIChatbotDialog extends Dialog {
         }
     }
     
+    // "Explain my changes": send the workspace circuit to the agent, which compares it with the circuit it generated
+    // in this conversation. Code finds the differences; the model only words them (see add/agent/feedback).
+    private void explainChanges() {
+        if (isWaitingForResponse) {
+            addMessageToChat("System", "Please wait for the current response to complete.", true);
+            return;
+        }
+        if (sessionId == null) {
+            addMessageToChat("System", "Generate a circuit first; there is nothing to compare against yet.", true);
+            return;
+        }
+        JSONObject requestData = new JSONObject();
+        requestData.put("session_id", new JSONString(sessionId));
+        requestData.put("target", new JSONString("circuitjs"));
+        requestData.put("netlist", new JSONString(sim.dumpCircuit()));
+        
+        sendButton.setEnabled(false);
+        explainButton.setEnabled(false);
+        isWaitingForResponse = true;
+        addMessageToChat("AI Assistant", "Comparing your circuit with the generated one...", true);
+        
+        RequestBuilder builder = new RequestBuilder(RequestBuilder.POST, RAG_API_URL + "/explain-changes");
+        builder.setHeader("Content-Type", "application/json");
+        builder.setTimeoutMillis(REQUEST_TIMEOUT_MS);
+        try {
+            builder.sendRequest(requestData.toString(), new RequestCallback() {
+                public void onResponseReceived(Request request, Response response) {
+                    removeLastMessage();
+                    sendButton.setEnabled(true);
+                    explainButton.setEnabled(true);
+                    isWaitingForResponse = false;
+                    String text = null;
+                    if (response.getStatusCode() == 200) {
+                        try {
+                            JSONObject obj = JSONParser.parseStrict(response.getText()).isObject();
+                            JSONValue t = obj == null ? null : obj.get("text");
+                            if (t != null && t.isString() != null) {
+                                text = t.isString().stringValue();
+                            }
+                        } catch (Exception e) {
+                            text = null;
+                        }
+                    }
+                    if (text == null) {
+                        addMessageToChat("AI Assistant", "Could not explain the changes (HTTP " + response.getStatusCode() + ").", true);
+                    } else {
+                        addMessageToChat("AI Assistant", formatMarkdown(text), true);
+                    }
+                }
+                
+                public void onError(Request request, Throwable exception) {
+                    removeLastMessage();
+                    sendButton.setEnabled(true);
+                    explainButton.setEnabled(true);
+                    isWaitingForResponse = false;
+                    addMessageToChat("AI Assistant", "Connection error: " + escapeHtml(String.valueOf(exception.getMessage())), true);
+                }
+            });
+        } catch (RequestException e) {
+            removeLastMessage();
+            sendButton.setEnabled(true);
+            explainButton.setEnabled(true);
+            isWaitingForResponse = false;
+            addMessageToChat("AI Assistant", "Failed to send request: " + escapeHtml(String.valueOf(e.getMessage())), true);
+        }
+    }
+    
+    // Right after "Import Circuit", tell the server what the workspace looks like. CircuitJS rewrites a circuit when it
+    // loads it, so "Explain my changes" compares against this snapshot, not against the generator's text. The server
+    // keeps it, so it survives closing the dialog or reloading the page. Failure is harmless: the explanation then
+    // falls back to the generator's text and may show differences nobody made.
+    private void sendWorkspaceBaseline(String dump) {
+        if (sessionId == null) {
+            return;
+        }
+        JSONObject requestData = new JSONObject();
+        requestData.put("session_id", new JSONString(sessionId));
+        requestData.put("target", new JSONString("circuitjs"));
+        requestData.put("netlist", new JSONString(dump));
+        RequestBuilder builder = new RequestBuilder(RequestBuilder.POST, RAG_API_URL + "/workspace-baseline");
+        builder.setHeader("Content-Type", "application/json");
+        builder.setTimeoutMillis(10000);
+        try {
+            builder.sendRequest(requestData.toString(), new RequestCallback() {
+                public void onResponseReceived(Request request, Response response) { }
+                public void onError(Request request, Throwable exception) { }
+            });
+        } catch (RequestException e) {
+            // ignored on purpose, see above
+        }
+    }
+    
     private void importCircuit() {
         if (lastCircuitText != null && !lastCircuitText.isEmpty()) {
             sim.pushUndo();
             sim.importCircuitFromText(lastCircuitText, false);
+            sendWorkspaceBaseline(sim.dumpCircuit());
             addMessageToChat("System", "Circuit imported successfully!", true);
             importButton.setEnabled(false);
             lastCircuitText = null;

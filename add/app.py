@@ -26,7 +26,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from agent import service
+from agent import feedback, service
 
 app = FastAPI(title="Circuit Agent API")
 
@@ -171,6 +171,9 @@ def _handle_turn(session_id: str | None, text: str, target: str = DEFAULT_TARGET
         except OSError as e:
             print(f"Warning: could not save transcript for {sid}: {e}")
 
+        if circuits:  # the newest generated circuit and its confirmed parameters are what "explain my changes" compares against
+            feedback.record_baseline(service.OUTPUT_DIR, target, sid, circuits[-1])
+
     return sid, reply, circuits
 
 
@@ -196,6 +199,17 @@ class ChatResponse(BaseModel):
     target: str = DEFAULT_TARGET
     reply: str
     circuits: list[Circuit]
+
+
+class ExplainRequest(BaseModel):
+    session_id: str
+    target: str = DEFAULT_TARGET
+    netlist: str = Field(..., min_length=1, max_length=feedback.session.MAX_NETLIST_CHARS)   # the workspace circuit as text
+    # SPICE canvas only: the canvas netlist captured when the circuit was drawn, and {canvas element id: part name} for
+    # both netlists. They make part matching exact. Leave them out when the user edited the netlist text instead.
+    refs: dict[str, str] | None = None
+    baseline_netlist: str | None = Field(None, max_length=feedback.session.MAX_NETLIST_CHARS)
+    baseline_refs: dict[str, str] | None = None
 
 
 class DialogQuery(BaseModel):
@@ -240,6 +254,39 @@ def dialog_query(req: DialogQuery):
     return out
 
 
+def _tool_functions(target: str) -> dict:
+    """The functions of one mode, for their docstrings. Older service.py files only have available_functions."""
+    return getattr(service, "_FUNCTIONS", {}).get(target) or getattr(service, "available_functions", {})
+
+
+class WorkspaceBaseline(BaseModel):
+    session_id: str
+    target: str = DEFAULT_TARGET
+    netlist: str = Field(..., min_length=1, max_length=feedback.session.MAX_NETLIST_CHARS)
+
+
+@app.post("/workspace-baseline")
+def workspace_baseline(req: WorkspaceBaseline):
+    """The workspace dump taken right after the user imported the generated circuit (see feedback.session)."""
+    target = _target(req.target)
+    if not _SID_RE.match(req.session_id):
+        raise HTTPException(status_code=404, detail="Unknown session")
+    return {"saved": feedback.record_workspace_baseline(service.OUTPUT_DIR, target, req.session_id, req.netlist)}
+
+
+@app.post("/explain-changes")
+def explain_changes(req: ExplainRequest):
+    """Compare the user's workspace circuit with the circuit generated in this session and explain the differences.
+    Code does the comparison; the model only words it. The reply always says the requirement was not re-checked."""
+    target = _target(req.target)
+    if not _SID_RE.match(req.session_id):
+        raise HTTPException(status_code=404, detail="Unknown session")
+    result = feedback.explain(
+        service.OUTPUT_DIR, target, req.session_id, req.netlist, _tool_functions(target), feedback.default_llm(service),
+        refs=req.refs, baseline_netlist=req.baseline_netlist, baseline_refs=req.baseline_refs)
+    return {"success": True, "session_id": req.session_id, "target": target, **result}
+
+
 @app.get("/history/{session_id}")
 def history(session_id: str, target: str = DEFAULT_TARGET):
     """Transcript for a session (empty list if unknown) so the dialog can restore it."""
@@ -265,6 +312,7 @@ def reset(session_id: str, target: str = DEFAULT_TARGET):
             session["messages"] = _new_conversation(target)
             session["transcript"] = []
     _session_file(session_id, target).unlink(missing_ok=True)
+    feedback.clear_baseline(service.OUTPUT_DIR, target, session_id)
     return {"session_id": session_id, "target": target, "status": "reset"}
 
 
@@ -276,6 +324,7 @@ def delete_session(session_id: str, target: str = DEFAULT_TARGET):
     with _sessions_guard:
         _sessions.pop((target, session_id), None)
     _session_file(session_id, target).unlink(missing_ok=True)
+    feedback.clear_baseline(service.OUTPUT_DIR, target, session_id)
     return {"session_id": session_id, "target": target, "status": "deleted"}
 
 
