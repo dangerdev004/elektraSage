@@ -16,7 +16,7 @@ const load = () => {
 
 export function SidePanel({
   running, onReset, onToggleRun, sliders, setSliders, powerEnabled, title,
-  analysisLabel, onSetup, status, getNetlist,
+  analysisLabel, onSetup, status, getNetlist, onNetlist,
 }) {
   const [state, setState] = useState(load);
   const drag = useRef(null);
@@ -57,7 +57,7 @@ export function SidePanel({
       <label className="side-label">Current Circuit:</label>
       <div className="circuit-title">{title}</div>
 
-      <ChatPanel getNetlist={getNetlist} />
+      <ChatPanel getNetlist={getNetlist} onNetlist={onNetlist} />
     </aside>
   );
 }

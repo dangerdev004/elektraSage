@@ -77,6 +77,13 @@ export const DEFS = {
   TFlipFlopElm: { ...chip('T FF', [{ n: 'T', x: 0, y: -16, side: 'l' }, { n: '', x: 0, y: 16, side: 'l', clk: true }, ...SETRST, ...QQ]), label: 'T Flip-Flop' },
   LatchElm: { ...chip('D LATCH', [{ n: 'D', x: 0, y: -16, side: 'l' }, { n: 'EN', x: 0, y: 16, side: 'l' }, ...SETRST, ...QQ]), label: 'Latch' },
   SRLatchElm: { ...chip('SR LATCH', [{ n: 'S', x: 0, y: -16, side: 'l' }, { n: 'R', x: 0, y: 16, side: 'l' }, ...QQ]), label: 'SR Latch' },
+  // 555 timer: terminal order is the SPICE pin order of the built-in model (1 GND, 2 TRIG, 3 OUT, 4 RESET, 5 CTRL, 6 THR, 7 DIS, 8 VCC).
+  TimerElm: { ...chip('555', [
+    { n: 'GND', x: 48, y: 48, side: 'b' }, { n: 'TRG', x: 0, y: -16, side: 'l' },
+    { n: 'OUT', x: 'L', y: 0, side: 'r' }, { n: 'RST', x: 'L', y: -16, side: 'r' },
+    { n: 'CTL', x: 0, y: 0, side: 'l' }, { n: 'THR', x: 0, y: 16, side: 'l' },
+    { n: 'DIS', x: 'L', y: 16, side: 'r' }, { n: 'VCC', x: 48, y: -48, side: 't' },
+  ]), label: '555 Timer' },
   SubcktElm: { kind: 'subckt', minLen: 160, terminals: subcktTerminals, halfH: 32, ext: 0, label: 'Subcircuit' },
   OpAmpElm: { kind: 'opamp', minLen: 64, terminals: opamp, halfH: 34, ext: 0, label: 'Op Amp (ideal)' },
 };
@@ -96,6 +103,7 @@ export const PIN_NAMES = {
   NTransistorElm: ['B', 'C', 'E'], PTransistorElm: ['B', 'C', 'E'],
   NMosfetElm: ['G', 'D', 'S'], PMosfetElm: ['G', 'D', 'S'],
   OpAmpElm: OPAMP, OpAmpRealElm: OPAMP, OpAmpSwapElm: ['+', '\u2212', 'OUT'],
+  TimerElm: ['GND', 'TRIG', 'OUT', 'RESET', 'CTRL', 'THR', 'DIS', 'VCC'],
 };
 export const pinNames = (el) => (el.type === 'SubcktElm' ? (el.pins ?? []).map((_, i) => String(i + 1)) : PIN_NAMES[el.type] ?? null);
 

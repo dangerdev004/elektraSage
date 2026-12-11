@@ -19,6 +19,8 @@ import { directiveAnalysis } from './sim/directives.js';
 import { ANALYSES, defaultAnalysis } from './sim/analysis.js';
 import { parseValue } from './sim/units.js';
 import { NgspiceServerEngine } from './sim/engine-server.js';
+import { NetlistEditor } from './components/NetlistEditor.jsx';
+import { detectAnalysis } from './sim/rawnetlist.js';
 import { si } from './sim/plotter.js';
 import { addMeterVectors, meterReading } from './sim/results.js';
 
@@ -75,6 +77,8 @@ export default function App() {
   const [warnings, setWarnings] = useState([]);
   const [setupOpen, setSetupOpen] = useState(false);
   const [netlistView, setNetlistView] = useState(null);
+  const [rawNet, setRawNet] = useState(null); // netlist text from the chat agent: { name, text }
+  const [rawOpen, setRawOpen] = useState(false);
   const [packOpen, setPackOpen] = useState(false);
   const [library, setLibrary] = useState({ models: [], files: [], problems: [], dir: '' });
   const [libLoading, setLibLoading] = useState(false);
@@ -194,6 +198,46 @@ export default function App() {
       setStatus({ state: 'error', message: 'Simulation failed' });
     }
   }, [editor, engine, makeNetlist, analysis]);
+
+  // Run netlist text as it is (a circuit the chat agent generated, possibly edited by hand). The results go to the same
+  // panel as a canvas run; they are marked raw so they are not reported as stale when the drawing changes.
+  const runRaw = useCallback(async (text) => {
+    const name = rawNet?.name ?? 'netlist';
+    setRawNet((r) => ({ ...(r ?? {}), name, text }));
+    setRawOpen(false);
+    setScope({ open: true });
+    setWarnings([]);
+    const type = detectAnalysis(text);
+    if (!type) {
+      runToken.current += 1;
+      setErrors(['The netlist has no analysis line (.tran, .ac, .dc or .op).']);
+      setResult(null);
+      setStatus({ state: 'error', message: "Can't simulate: no analysis line" });
+      return;
+    }
+    setErrors([]);
+    const token = ++runToken.current;
+    setStatus({ state: 'running', message: 'Running ngspice…' });
+    try {
+      const res = await engine.run({ netlist: text, analysisType: type, libs: [] });
+      if (token !== runToken.current) return;
+      resultCount.current += 1;
+      const points = res.x ? res.x.length : 1;
+      setResult({ ...addMeterVectors(res, []), meters: [], id: resultCount.current, snapshot: null, raw: true, rawLabel: `${name}, ${type}` });
+      setStatus({ state: 'done', message: `Done: ${points} point${points === 1 ? '' : 's'}` });
+    } catch (e) {
+      if (token !== runToken.current) return;
+      console.error(e);
+      setResult(null);
+      setErrors([e.message]);
+      setStatus({ state: 'error', message: 'Simulation failed' });
+    }
+  }, [engine, rawNet]);
+
+  const onAgentNetlist = useCallback((circuit, open) => {
+    setRawNet({ name: circuit.circuit, text: circuit.netlist });
+    if (open) setRawOpen(true);
+  }, []);
 
   const stopSim = useCallback(() => {
     if (!running) return;
@@ -379,7 +423,7 @@ export default function App() {
   }, [editor, notify, runSim, stopSim, clearResults, makeNetlist, refreshLibrary, saveFile, title]);
 
   // after a dialog closes, give the keyboard back to the canvas so part keys (r, w, d ...) work again
-  const anyDialog = !!(editing || setupOpen || netlistView || packOpen || libOpen || textDlg || keysOpen || about);
+  const anyDialog = !!(editing || setupOpen || netlistView || rawOpen || packOpen || libOpen || textDlg || keysOpen || about);
   const wasDialog = useRef(false);
   useEffect(() => {
     if (wasDialog.current && !anyDialog) editor.canvas?.focus();
@@ -412,13 +456,14 @@ export default function App() {
   const closeCtx = useCallback(() => setCtxMenu(null), []);
 
   // results belong to the circuit as it was when RUN was pressed; say so when it has changed
-  const stale = !!result && result.snapshot !== editor.snapshot();
+  const stale = !!result && !result.raw && result.snapshot !== editor.snapshot();
   const shownStatus = stale && status.state === 'done'
     ? { state: 'stale', message: 'Circuit changed since this run. Press RUN again.' }
     : status;
 
   const dirAnalysis = directiveAnalysis(editor.els, { unrestricted: !!library.unrestricted }); // a .op/.tran/.ac/.dc typed in a SPICE Directive replaces Analysis Setup
-  const analysisLabel = dirAnalysis ? `${dirAnalysis.text} (directive)` : ANALYSES[analysis.type].label;
+  const canvasAnalysisLabel = dirAnalysis ? `${dirAnalysis.text} (directive)` : ANALYSES[analysis.type].label;
+  const analysisLabel = result?.raw ? result.rawLabel : canvasAnalysisLabel; // a raw-netlist run says which circuit it was
   const resultsPanel = (floating) => (
     <ResultsPanel
       height={panelH}
@@ -466,6 +511,7 @@ export default function App() {
           powerEnabled={opts.showPower}
           title={title}
           getNetlist={() => makeNetlist().text}
+          onNetlist={onAgentNetlist}
           analysisLabel={analysisLabel}
           onSetup={() => setSetupOpen(true)}
           status={shownStatus}
@@ -559,6 +605,7 @@ export default function App() {
         />
       )}
       {netlistView && <NetlistDialog netlist={netlistView} onClose={() => setNetlistView(null)} />}
+      {rawOpen && rawNet && <NetlistEditor doc={rawNet} onRun={runRaw} onClose={() => setRawOpen(false)} />}
       {about && <AboutDialog onClose={() => setAbout(false)} />}
     </div>
   );

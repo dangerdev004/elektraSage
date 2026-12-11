@@ -86,6 +86,27 @@ export function analyzeNodes(elements, terminalsOf) {
   };
 }
 
+// Built-in 555 timer (the "555 Timer" part). Same behavioural model as the spice_tier1 generator (divider, two comparators,
+// a set/reset latch held as the voltage on a capacitor, a discharge switch, an output stage); names are suffixed _bi so
+// they never clash with a NE555 pulled in from the model library. Pins in order: gnd trig out reset ctrl thr dis vcc.
+const NE555_BUILTIN = [
+  '.model s555_bi sw(vt=0.5 vh=0.1 ron=10 roff=1e12)',
+  '.subckt NE555_BI gnd trig out reset ctrl thr dis vcc',
+  'R1 vcc ctrl 5k',
+  'R2 ctrl nd 5k',
+  'R3 nd gnd 5k',
+  'Bset set gnd V=0.5*(1+tanh(60*(V(nd,gnd)-V(trig,gnd))))',
+  'Brst rst gnd V=max(0.5*(1+tanh(60*(V(thr,gnd)-V(ctrl,gnd)))),0.5*(1-tanh(60*(V(reset,gnd)-0.7))))',
+  'Cq q gnd 1n',
+  'Rq q gnd 1e11',
+  'Bq gnd q I=0.1*(V(set,gnd)*(V(vcc,gnd)-V(q,gnd))-V(rst,gnd)*V(q,gnd))+0.02*(0.5*V(vcc,gnd)*(1+tanh(20*(V(q,gnd)-0.5*V(vcc,gnd))))-V(q,gnd))',
+  'Bout oi gnd V=V(vcc,gnd)*(0.5+0.5*tanh(20*(V(q,gnd)-0.5*V(vcc,gnd))))',
+  'Rout oi out 10',
+  'Bqn qn gnd V=1-V(q,gnd)/V(vcc,gnd)',
+  'Sdis dis gnd qn gnd s555_bi',
+  '.ends NE555_BI',
+].join('\n');
+
 /**
  * Build the deck.
  * Returns { ok, text, errors, warnings, refs, sources } — `text` is only meaningful when ok.
@@ -98,6 +119,7 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
   const warnings = [];
   const cards = [];
   const modelCards = new Map(); // model name -> .model card
+  const subcktDefs = new Map(); // built-in .subckt definitions, written before the circuit (same order as the spice_tier generators)
   const cardNames = new Map(); // 'TYPE|params' -> model name (identical parameter sets share one card)
   const refs = new Map();
   const sources = [];
@@ -217,6 +239,7 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
   const directiveAnalysis = []; // .op/.tran/.ac/.dc lines typed in a directive (they replace Analysis Setup)
   const meters = []; // voltmeters, ammeters, ohmmeters: how to read them from the result
   const gates = []; // logic gates and flip-flops, wired up with bridges after the loop
+  let timers = 0; // built-in 555 timers placed (they bring their own model and an initial latch state)
   const openNets = new Set(); // nets of unused optional pins (SET, RST, unused Q-bar): no warning for those
   const gateModels = new Map(); // 'd_and|delay' -> model name
   for (const el of parts) {
@@ -390,6 +413,18 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
         use(...t);
         libs.add(entry.file);
         cards.push(`${ref(el, 'X')} ${t.join(' ')} ${entry.name}${given.length ? ` ${given.join(' ')}` : ''}`);
+        break;
+      }
+
+      // Built-in 555 timer: one X instance of the NE555_BI model above. The latch starts reset (.nodeset) so a
+      // transient run does not begin in an undefined state; the instance's internal node is x<n>.q.
+      case 'TimerElm': {
+        use(...t);
+        timers++;
+        const r = ref(el, 'X');
+        subcktDefs.set('NE555_BI', NE555_BUILTIN);
+        modelCards.set(`nodeset_${r}`, `.nodeset V(${r.toLowerCase()}.q)=0`);
+        cards.push(`${r} ${t.join(' ')} NE555_BI`);
         break;
       }
 
@@ -648,12 +683,13 @@ export function buildCircuitNetlist({ elements, terminalsOf, title = 'circuit', 
     if (!ports.length) errors.push('Add at least one Subcircuit Port (Draw > Outputs and Labels) to mark the pins of the block.');
     if (elements.some((e) => e.type === 'SubcktElm')) errors.push('Packing a circuit that contains Subcircuit blocks is not supported yet.');
     if (gates.length) errors.push('Packing circuits with digital parts (gates, flip-flops) is not supported yet.');
+    if (timers) errors.push('Packing circuits that contain a 555 timer is not supported yet.');
     if (libs.size) errors.push('Packing circuits that use library models is not supported yet (the block would need those files).');
     if (directiveLines.length) errors.push('Remove SPICE Directive parts before packing; directives are not allowed inside a subcircuit.');
     const bodyText = [`* ${String(title).replace(/[\r\n]+/g, ' ').trim() || 'circuit'} - packed by circuit-ui`, `.subckt ${pack.name} ${ports.join(' ')}`, ...cards, ...modelCards.values(), `.ends ${pack.name}`, ''].join('\n');
     return { ok: errors.length === 0, text: bodyText, errors, warnings, refs, sources, libs: [], ports };
   }
-  const text = [safeTitle, ...libNote, ...cards, ...modelCards.values(), ...directiveLines, command, '.end', ''].join('\n');
+  const text = [safeTitle, ...libNote, ...subcktDefs.values(), ...cards, ...modelCards.values(), ...directiveLines, command, '.end', ''].join('\n');
   if (meters.some((m) => m.kind === 'ohm') && elements.some((e) => ['DCVoltageElm', 'ACVoltageElm', 'RailElm', 'ACRailElm', 'CurrentElm', 'ClockElm', 'LogicInputElm'].includes(e.type))) {
     warnings.push('Ohmmeter: the circuit still has sources switched on, so the reading includes their effect. Remove or short them to measure resistance.');
   }

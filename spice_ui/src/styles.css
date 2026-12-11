@@ -107,6 +107,8 @@ ul.warn { margin: 6px 0 0; padding-left: 18px; color: #ffcc80; }
 .side .collapse { align-self: flex-end; margin-bottom: 4px; }
 .chat { display: flex; flex-direction: column; gap: 4px; flex: 1 1 200px; min-height: 200px; margin-top: 10px; border-top: 1px solid var(--line); padding-top: 4px; }
 .chat-head { display: flex; align-items: center; justify-content: space-between; }
+.chat-modes { display: flex; gap: 3px; }
+.chat-modes .mini.on { background: #cfe0f7; border-color: #5b8bd0; }
 .chat-title { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-log { flex: 1; min-height: 80px; overflow-y: auto; background: #fff; border: 1px solid var(--line); padding: 4px; font-size: 12px; }
 .chat-msg { margin: 0 0 6px; padding: 4px 6px; border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }

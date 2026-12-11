@@ -5,6 +5,7 @@
 // POST /api/simulate  { netlist: string, libs?: string[] }  ->  { raw: <parsed raw file>, log: string }
 //                     libs = file names from the model folder; the server adds the .include lines
 // GET  /api/models                          ->  { dir, files, models: [{kind,name,type,file}], problems }
+// POST /api/agent/chat, /api/agent/reset, GET /api/agent/config: the Build chat (forwarded to the circuit agent)
 // GET  /api/health                         ->  { ok: true, ngspice: "<first line of --version>" }
 //
 // It runs   ngspice -b -r out.raw -o out.log circuit.cir   in a fresh temp directory and parses the
@@ -15,6 +16,7 @@
 //   CHAT_URL      chat endpoint for the side-panel chat (OpenAI-compatible /v1/chat/completions, as served by
 //                 Ollama, LM Studio, llama.cpp, vLLM ...; unset = chat disabled). CHAT_MODEL, CHAT_API_KEY optional.
 //   SIM_TIMEOUT_MS  kill a run after this long       (default 60000)
+//   AGENT_URL     the circuit agent (add/ service) the Build chat talks to  (default http://127.0.0.1:5000)
 //
 // Safety: it listens on 127.0.0.1 only, accepts JSON only, refuses cross-site browser requests,
 // caps the request size, and rejects netlists that contain ngspice control constructs (.control,
@@ -155,6 +157,63 @@ async function askModel(messages) {
   } finally { clearTimeout(timer); }
 }
 
+// ---- circuit agent (the add/ service, "spice" mode) -------------------------------------------------------------
+// The browser talks to this server only; the server forwards to the agent. AGENT_URL defaults to the usual local port.
+const AGENT_TARGET = 'spice';
+const MAX_AGENT_NETLIST = 1024 * 1024;
+const agentUrl = () => (process.env.AGENT_URL || 'http://127.0.0.1:5000').replace(/\/+$/, '');
+const SESSION_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Is the agent reachable, and does it have the spice mode? Never throws. */
+export async function agentConfig() {
+  const url = agentUrl();
+  try {
+    const r = await fetch(`${url}/health`, { signal: AbortSignal.timeout(2500) });
+    const j = await r.json().catch(() => ({}));
+    const tools = Array.isArray(j?.tools?.[AGENT_TARGET]) ? j.tools[AGENT_TARGET].length : 0;
+    const hasTarget = Array.isArray(j?.targets) && j.targets.includes(AGENT_TARGET);
+    return { url, reachable: r.ok, ready: r.ok && hasTarget && tools > 0, tools };
+  } catch {
+    return { url, reachable: false, ready: false, tools: 0 };
+  }
+}
+
+/** Validate the browser's request -> { error } or { payload } for the agent. */
+export function buildAgentRequest(body) {
+  const message = body?.message;
+  if (typeof message !== 'string' || !message.trim() || message.length > 4000) return { error: 'Send a message of 1 to 4000 characters.' };
+  const sid = body?.sessionId;
+  if (sid !== undefined && sid !== null && !(typeof sid === 'string' && SESSION_ID.test(sid))) return { error: 'Invalid session id.' };
+  return { payload: { message: message.trim(), session_id: sid || undefined, target: AGENT_TARGET } };
+}
+
+/** Ask the agent for one turn -> { sessionId, reply, circuits: [{ circuit, arguments, netlist }] }. Throws with .status. */
+export async function askAgent(payload) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 300000);
+  try {
+    const r = await fetch(`${agentUrl()}/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: ctl.signal, body: JSON.stringify(payload) });
+    const text = await r.text();
+    let j = null;
+    try { j = JSON.parse(text); } catch { /* not JSON */ }
+    if (!r.ok) throw Object.assign(new Error(`The circuit agent answered HTTP ${r.status}: ${String(j?.detail ?? j?.error ?? text).slice(0, 300)}`), { status: 502 });
+    if (typeof j?.reply !== 'string') throw Object.assign(new Error('The circuit agent replied in a format this app does not understand (expected reply).'), { status: 502 });
+    const circuits = (Array.isArray(j.circuits) ? j.circuits : [])
+      .filter((c) => c && typeof c.netlist === 'string' && c.netlist.length <= MAX_AGENT_NETLIST)
+      .map((c) => ({ circuit: String(c.circuit ?? 'circuit').slice(0, 80), arguments: c.arguments && typeof c.arguments === 'object' ? c.arguments : {}, netlist: c.netlist }));
+    return { sessionId: typeof j.session_id === 'string' ? j.session_id : null, reply: j.reply.slice(0, 100000), circuits };
+  } catch (e) {
+    if (e.status) throw e;
+    throw Object.assign(new Error(e.name === 'AbortError' ? 'The circuit agent did not answer within 300 s.' : `Could not reach the circuit agent (${e.cause?.code ?? e.message}).`), { status: 502 });
+  } finally { clearTimeout(timer); }
+}
+
+async function resetAgent(sessionId) {
+  try {
+    await fetch(`${agentUrl()}/reset/${encodeURIComponent(sessionId)}?target=${AGENT_TARGET}`, { method: 'POST', signal: AbortSignal.timeout(5000) });
+  } catch { /* the conversation is cleared in the browser either way */ }
+}
+
 function send(res, status, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -232,6 +291,27 @@ export function makeServer() {
         const built = buildChatMessages(body);
         if (built.error) return send(res, 400, { error: built.error });
         try { return send(res, 200, { reply: await askModel(built.messages) }); } catch (e) { return send(res, e.status ?? 500, { error: e.message }); }
+      }
+      if (req.method === 'GET' && req.url === '/api/agent/config') return send(res, 200, await agentConfig());
+      if (req.method === 'POST' && (req.url === '/api/agent/chat' || req.url === '/api/agent/reset')) {
+        if (!/^application\/json/i.test(req.headers['content-type'] ?? '')) return send(res, 415, { error: 'Send JSON.' });
+        let size = 0;
+        const chunks = [];
+        for await (const c of req) {
+          size += c.length;
+          if (size > MAX_CHAT_BODY) return send(res, 413, { error: 'Request too large.' });
+          chunks.push(c);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return send(res, 400, { error: 'Invalid JSON.' }); }
+        if (req.url === '/api/agent/reset') {
+          if (!(typeof body?.sessionId === 'string' && SESSION_ID.test(body.sessionId))) return send(res, 400, { error: 'Invalid session id.' });
+          await resetAgent(body.sessionId);
+          return send(res, 200, { ok: true });
+        }
+        const built = buildAgentRequest(body);
+        if (built.error) return send(res, 400, { error: built.error });
+        try { return send(res, 200, await askAgent(built.payload)); } catch (e) { return send(res, e.status ?? 500, { error: e.message }); }
       }
       if (req.method === 'POST' && req.url === '/api/simulate') {
         if (!/^application\/json/i.test(req.headers['content-type'] ?? '')) return send(res, 415, { error: 'Send JSON.' });
